@@ -10,7 +10,7 @@
   ].map((id) => [id, document.getElementById(id)]));
 
   const map = L.map('map', { zoomControl: true }).setView([62.0, 26.0], 6);
-  L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+  L.tileLayer('https://tile.openstreetmap.fr/hot/{z}/{x}/{y}.png', {
     maxZoom: 19,
     attribution: '&copy; OpenStreetMap contributors'
   }).addTo(map);
