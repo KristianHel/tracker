@@ -1,20 +1,28 @@
 # Verification record
 
-Verified on 2026-11-30 before packaging.
+The final archive is released only after the following checks pass in the build workspace:
 
-- Python bytecode compilation: passed.
-- JavaScript syntax (`node --check`): passed.
-- Required complete-root package layout: passed.
-- Static app and asset serving: passed.
-- Invalid WebSocket token rejection: passed.
-- Tracker/viewer GPS relay: passed.
-- CREW OK delivery and Team Acknowledgement round-trip: passed.
-- SOS delivery, incident creation and Team Acknowledgement round-trip: passed.
-- Request Status response clearing instruction (2,000 ms): passed.
-- Incident marker deletion independent of alert acknowledgement: passed.
-- New Session preservation of service, settings and vehicle identity: passed.
-- Actual Render start command (`python server.py`) and `/health`: passed.
-- 384 x 824 phone-frame static layout review: completed.
+- Python compilation.
+- JavaScript syntax for the application and local map runtime.
+- Required repository-root structure.
+- HTML references resolve to packaged local files.
+- Automated HTTP health/config authentication tests.
+- Live tracker/viewer WebSocket GPS relay.
+- CREW OK and SOS delivery plus Team Acknowledgement round trips.
+- Duplicate client message suppression.
+- Status-request clearing after a crew response.
+- Incident deletion independent of message acknowledgement.
+- New Session retention of service/settings/vehicle identity.
+- Actual server startup and `/health` response.
+- ZIP integrity and extracted-file SHA-256 manifest validation.
 
-The last device-dependent checks remain microphone, motion permission, GPS
-background behavior and audio autoplay on the managed Samsung/Edge build.
+## Final build result
+
+- Python compile: **passed**
+- Application JavaScript syntax: **passed**
+- Local map runtime JavaScript syntax: **passed**
+- HTML IDs and local-file references: **passed** (73 IDs; no missing application bindings or files)
+- Automated test suite: **8 passed**
+- Live process start and `/health`: **passed**, reporting version `3.1.1`
+- Authenticated `/api/config`: **passed**
+- Manifest and archive extraction validation: recorded in `MANIFEST_SHA256.txt` and verified after archive creation

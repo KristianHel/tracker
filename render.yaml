@@ -8,9 +8,11 @@ services:
     healthCheckPath: /health
     autoDeploy: true
     envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.7
       - key: TRACKER_TOKEN
-        sync: false
+        generateValue: true
       - key: VIEWER_TOKEN
-        sync: false
+        generateValue: true
       - key: MAPTILER_KEY
         sync: false

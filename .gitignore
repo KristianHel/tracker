@@ -1,7 +1,6 @@
 __pycache__/
 .pytest_cache/
-*.py[cod]
-.env
 .venv/
+.env
+*.pyc
 .DS_Store
-verification/

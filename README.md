@@ -1,80 +1,62 @@
 # TGR-WRT Vehicle Status V3.1.1
 
-A complete, in-place replacement for the working V3 GitHub/Render application.
-It serves both the team viewer and vehicle-phone interface from one Render web
-service and uses separate tracker and viewer access tokens.
+A complete, Render-deployable live vehicle-status application for one vehicle phone and one or more team viewers.
 
-## Important: this is the complete package
+## Repository root
 
-After extracting the ZIP, the application root must contain:
+Upload the **contents of this folder** to the GitHub repository root. GitHub must show `server.py`, `requirements.txt`, `render.yaml`, `Procfile`, `public/` and `tests/` directly at the top level. Do not upload an extra enclosing folder.
 
-```text
-server.py
-requirements.txt
-render.yaml
-runtime.txt
-Procfile
-public/
-tests/
-README.md
-UPGRADE_FROM_V3.md
-DEPLOYMENT_CHECKLIST.md
-```
+## Features
 
-If GitHub shows only `server.py`, `requirements.txt` and four files under
-`public/`, the manual-update bundle (or the wrong staging folder) was used.
-Do not upload the outer extracted folder as a nested repository directory.
-`server.py` must be at the repository root.
+- Live phone GPS, speed, heading, accuracy, route and data freshness over WebSocket.
+- MapTiler raster map when `MAPTILER_KEY` is set; OpenStreetMap fallback otherwise.
+- Dependency-free local map runtime (no map JavaScript CDN is required).
+- Service-area placement from the team viewer, adjustable diameter, hysteresis, confirmation delay, translucent circle and external label.
+- Vehicle states: offline/stale, in service, moving, stopped and alarm.
+- Optional relative microphone activity, impact detection, battery and screen wake lock.
+- 0.4-second hold buttons for SOS and CREW OK.
+- Server delivery confirmation, retry-safe client IDs and explicit Team Acknowledgement for every SOS and CREW OK.
+- Blinking crew SOS versus solid automatic incident alerts; map remains visible.
+- Persistent incident locations, each removable independently of acknowledgement/resolution.
+- Seven initials markers: EE, OS, SP, TK, OI, KR and grey custom.
+- Sound enable control, separate notification/alarm choices and tests that use the currently displayed choice before saving.
+- Status request clears after either crew response; CSV/GPX export; New Session retains service/settings/vehicle identity.
+- Responsive team view and a 384 × 824 single-screen vehicle-phone view.
 
-## Existing Render service
+## Environment variables
 
-The update does not rename or replace these environment variables:
+| Variable | Required | Purpose |
+|---|---:|---|
+| `TRACKER_TOKEN` | Yes in production | Vehicle-phone login token |
+| `VIEWER_TOKEN` | Yes in production | Team-viewer login token |
+| `MAPTILER_KEY` | Recommended | MapTiler raster tiles; OSM is used if blank |
+| `PORT` | Render sets it | HTTP port; local default is `10000` |
+| `MAX_HISTORY_POINTS` | No | In-memory route cap; default `10000` |
 
-- `TRACKER_TOKEN`
-- `VIEWER_TOKEN`
-- `MAPTILER_KEY`
+When token variables are absent, local development uses `tracker-demo` and `viewer-demo`. Never use those defaults operationally.
 
-Keep their current Render values. Do not create a new service and do not apply
-the Blueprint to the working service. The included `render.yaml` is for a clean
-rebuild or disaster recovery.
-
-The server is compatible with the normal V3 start command:
-
-```text
-python server.py
-```
-
-It also exposes `server:app` for an existing Uvicorn start command.
-
-## Local verification
+## Local run
 
 ```bash
 python -m venv .venv
 . .venv/bin/activate                 # Windows: .venv\Scripts\activate
-pip install -r requirements.txt
+pip install -r requirements-dev.txt
 python server.py
 ```
 
-Open `http://localhost:10000`. Development defaults are `viewer` and `tracker`
-only when the matching environment variables are absent. Always set strong
-Render tokens in production.
+Open `http://localhost:10000`. Use two tabs: Team monitoring with `viewer-demo`, Vehicle phone with `tracker-demo`.
 
-Run tests:
+## Tests
 
 ```bash
-pip install -r requirements-dev.txt
+python -m compileall -q server.py tests
+node --check public/app.js
+node --check public/vendor/minimap.js
 pytest -q
 ```
 
-## Operational notes
+## Important operating limits
 
-- Runtime route, alert and incident state is in memory and resets when Render
-  restarts. Browser preferences remain in local storage.
-- The microphone reports a relative 0-100 activity level, not calibrated dBA.
-  A managed phone or Edge policy can deny microphone/motion access; GPS and
-  crew messaging continue.
-- Browser sensor access needs HTTPS and user permission.
-- Battery is hidden when the browser does not expose the Battery Status API.
-- `MAPTILER_KEY` is returned to the browser because MapTiler raster tiles are
-  requested by the browser. Restrict the key to the deployed hostname in the
-  MapTiler account.
+This is a monitoring aid, not a certified safety, emergency-call or crash-detection system. Browser microphone readings are relative percentages, not calibrated dBA. GPS, microphone, motion, battery and background operation depend on the phone, browser, HTTPS and company policy. State is held in server memory and resets when the Render instance restarts. Use operational procedures and approved safety systems for real incidents.
+
+The included emblem was derived from the image supplied for this project. Confirm current rights-holder approval and brand guidelines before formal or public use.

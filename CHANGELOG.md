@@ -1,18 +1,16 @@
 # Changelog
 
-## 3.1.1 - corrected complete replacement
+## 3.1.1 — complete replacement
 
-- Rebuilt the full package from the application root rather than the manual
-  replacement staging directory.
-- Added root layout verification, manifest, hashes and deployment checklist.
-- Kept `TRACKER_TOKEN`, `VIEWER_TOKEN` and `MAPTILER_KEY` names and the
-  `python server.py` Render start path.
-- Required Team Acknowledgement for every SOS and CREW OK.
-- Added prominent phone acknowledgement feedback and Crew OK timestamps.
-- Added seven initial-in-circle vehicle identities and direction indicator.
-- Added individually removable incident-location markers.
-- Kept alert state independent from map-marker deletion.
-- Added compact one-screen phone layout and sensor diagnostics.
+- Rebuilt the full deployable repository rather than a manual-update subset.
+- Added explicit Team Acknowledgement to every CREW OK and SOS.
+- Added large blinking green acknowledgement feedback on the vehicle phone.
+- Added durable client-side crew-message queue and server deduplication.
+- Added crew timestamps, outstanding counter and two-second status-request clearing.
+- Added individually removable incident-location markers independent of alert acknowledgement.
+- Replaced vehicle artwork with centred initials in seven colour presets.
+- Cleaned the supplied emblem to a local transparent asset for login/header use.
+- Added single-screen phone layout, microphone diagnostics and optional motion/battery/wake-lock support.
 - Fixed sound tests to use the currently displayed selection before Save.
-- Preserved GPS, map, route, service area, reconnect, CSV/GPX and new-session
-  behavior.
+- Added a local dependency-free tile-map runtime, eliminating map-library CDN failure.
+- Added complete Render configuration, tests, deployment/rollback instructions and manifest verification.

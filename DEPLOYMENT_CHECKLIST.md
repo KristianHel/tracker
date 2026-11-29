@@ -1,32 +1,41 @@
 # Deployment checklist
 
-## Repository layout
+## Safest replacement of the existing Render service
 
-- [ ] `server.py` is in the GitHub repository root.
-- [ ] `public/index.html`, `public/app.css`, `public/app.js` and
-      `public/toyota-emblem.png` exist.
-- [ ] No extra `TGR-WRT-Vehicle-Status-V3.1-complete/` nesting exists in GitHub.
-- [ ] `requirements.txt` is in the repository root.
+1. In GitHub, use **Code → Download ZIP** to back up the working repository.
+2. Extract `TGR-WRT-Vehicle-Status-V3.1-COMPLETE.zip` locally.
+3. Open the extracted `TGR-WRT-Vehicle-Status-V3.1-COMPLETE` folder.
+4. Upload **everything inside it** to the existing GitHub repository root.
+5. Confirm the root directly contains:
+   - `server.py`
+   - `requirements.txt`
+   - `render.yaml`
+   - `runtime.txt`
+   - `Procfile`
+   - `public/`
+   - `tests/`
+6. Commit the replacement.
+7. In the existing Render Web Service, keep **Root Directory blank**.
+8. Keep build command: `pip install -r requirements.txt`.
+9. Keep start command: `python server.py`.
+10. Keep the current values of `TRACKER_TOKEN`, `VIEWER_TOKEN` and `MAPTILER_KEY`.
+11. Do **not** apply the Blueprint to an existing working service; `render.yaml` is for a new service.
+12. After deployment is Live, open `/health`. It must show `"ok": true` and `"version": "3.1.1"`.
 
-## Render settings to preserve
+## Functional acceptance test
 
-- [ ] Existing service and hostname retained.
-- [ ] Build command: `pip install -r requirements.txt`.
-- [ ] Start command: `python server.py` (or existing `uvicorn server:app ...`).
-- [ ] `TRACKER_TOKEN` unchanged.
-- [ ] `VIEWER_TOKEN` unchanged.
-- [ ] `MAPTILER_KEY` unchanged.
-- [ ] Root Directory blank unless the working V3 uses one.
+1. Open Team monitoring with the viewer token.
+2. Open Vehicle phone with the tracker token and allow precise location.
+3. Confirm the coloured initials marker moves and GPS freshness updates.
+4. Set SERVICE on the map and confirm the translucent circle and external label.
+5. Hold CREW OK; confirm it remains outstanding until Team Acknowledge.
+6. Confirm the phone flashes the large green TEAM ACKNOWLEDGED area.
+7. Hold SOS; confirm the top-left alert blinks, sound plays after sound is enabled, and an incident marker appears.
+8. Delete only that incident location; confirm the alert is not automatically acknowledged or resolved.
+9. Request status, then answer with CREW OK or SOS; confirm the orange request clears after about two seconds.
+10. In Settings, change a sound and press Test **before Save**; confirm the newly selected sound plays.
+11. Start New Session; confirm route/messages/incidents clear while service/settings/vehicle initials remain.
 
-## Functional smoke test
+## Rollback
 
-- [ ] `/health` reports `ok: true` and version `3.1.1`.
-- [ ] Viewer authenticates with viewer token.
-- [ ] Phone authenticates with tracker token.
-- [ ] GPS, route, speed and heading update.
-- [ ] CREW OK round-trip and Team Acknowledgement pass.
-- [ ] SOS round-trip, alarm, incident marker and acknowledgement pass.
-- [ ] Request Status clears after a response.
-- [ ] Service circle can be set and removed.
-- [ ] Sound choices play the currently displayed selection.
-- [ ] Phone fits without page scrolling at 384 x 824.
+If a check fails, redeploy the backup commit or restore the downloaded GitHub ZIP. Do not rotate tokens during rollback unless exposure is suspected.
