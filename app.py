@@ -27,7 +27,7 @@ SECURITY_HEADERS = {
     "Content-Security-Policy": (
         "default-src 'self'; script-src 'self' https://unpkg.com; "
         "style-src 'self' https://unpkg.com; "
-        "img-src 'self' data: https://*.tile.openstreetmap.org; "
+       "img-src 'self' data: https://*.tile.openstreetmap.org https://api.maptiler.com; "
         "connect-src 'self' ws: wss:; font-src 'self'; object-src 'none'; "
         "base-uri 'self'; frame-ancestors 'none'"
     ),
