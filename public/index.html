@@ -2,160 +2,145 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
   <meta name="theme-color" content="#111214">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src 'self' ws: wss: https://api.maptiler.com https://*.maptiler.com; img-src 'self' data: blob: https://api.maptiler.com https://*.maptiler.com https://*.tile.openstreetmap.org; style-src 'self' 'unsafe-inline' https://unpkg.com; script-src 'self' https://unpkg.com; font-src 'self' data:; media-src 'self' blob:; worker-src 'self' blob:">
   <title>TGR-WRT Vehicle Status</title>
   <link rel="icon" href="data:,">
   <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" crossorigin="">
-  <link rel="stylesheet" href="/static/app.css?v=3.1.0">
-  <script defer src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
-  <script defer src="/static/app.js?v=3.1.0"></script>
+  <link rel="stylesheet" href="/app.css?v=3.1.1">
 </head>
 <body>
-  <main id="login" class="login hidden" aria-labelledby="login-title">
-    <section class="login-card">
-      <div class="brand brand-login" aria-label="TGR-WRT Vehicle Status">
-        <img src="/static/toyota-emblem.png" alt="Toyota" width="72" height="44">
-        <div><strong>TGR-WRT</strong><span id="login-title">Vehicle Status</span></div>
+  <section id="login" class="login-shell">
+    <div class="login-card">
+      <img src="/toyota-emblem.png" class="brand-emblem brand-emblem-login" alt="Toyota emblem">
+      <p class="eyebrow">TGR-WRT</p>
+      <h1>VEHICLE STATUS</h1>
+      <p class="muted">Live vehicle safety and status monitor</p>
+      <div class="role-picker" role="group" aria-label="Interface">
+        <button type="button" class="role active" data-role="viewer">TEAM VIEWER</button>
+        <button type="button" class="role" data-role="tracker">VEHICLE PHONE</button>
       </div>
-      <form id="login-form" autocomplete="off">
-        <label>Display
-          <select id="login-role">
-            <option value="viewer">Team viewer</option>
-            <option value="tracker">Vehicle phone</option>
-          </select>
-        </label>
-        <label>Access token
-          <input id="login-token" type="password" required autocomplete="current-password">
-        </label>
-        <p id="login-error" class="error" role="alert"></p>
-        <button class="primary" type="submit">Open Vehicle Status</button>
-      </form>
-    </section>
-  </main>
+      <label class="field"><span>Access token</span><input id="tokenInput" type="password" autocomplete="current-password" placeholder="Enter token"></label>
+      <p id="loginError" class="form-error" role="alert"></p>
+      <button id="connectButton" class="primary wide">CONNECT</button>
+      <p class="version">V3.1.1</p>
+    </div>
+  </section>
 
-  <main id="viewer" class="viewer hidden">
-    <header class="viewer-header">
-      <div class="brand">
-        <img src="/static/toyota-emblem.png" alt="Toyota" width="42" height="26">
-        <div><strong>TGR-WRT</strong><span>Vehicle Status</span></div>
+  <main id="viewerApp" class="viewer-app hidden">
+    <header class="app-header">
+      <div class="brand-line">
+        <img src="/toyota-emblem.png" class="brand-emblem" alt="Toyota emblem">
+        <div><span class="brand-kicker">TGR-WRT</span><strong>VEHICLE STATUS</strong></div>
       </div>
-      <div class="header-state">
-        <span id="viewer-connection" class="pill offline"><i></i> Connecting</span>
-        <span id="sound-state" class="pill warning">Sound disabled</span>
-        <span id="unack-count" class="pill count">Unacknowledged 0</span>
-        <button id="open-settings" class="icon-button" aria-label="Open settings" title="Settings">⚙</button>
+      <div class="header-actions">
+        <span id="viewerConnection" class="connection-pill offline"><i></i> OFFLINE</span>
+        <button id="requestStatus" class="small-button orange">REQUEST STATUS</button>
+        <button id="settingsButton" class="icon-button" aria-label="Settings">⚙</button>
       </div>
     </header>
-    <section class="viewer-body">
-      <section class="map-shell">
-        <div id="map" aria-label="Live vehicle map"></div>
-        <div id="alert-stack" class="alert-stack" aria-live="assertive"></div>
-        <div id="toast-stack" class="toast-stack" aria-live="polite"></div>
-        <div class="map-controls">
-          <button id="locate-vehicle">Locate vehicle</button>
-          <button id="set-service">Set service</button>
-          <button id="clear-service">Clear service</button>
+
+    <section class="viewer-grid">
+      <div class="map-wrap">
+        <div id="map"></div>
+        <aside id="primaryAlert" class="primary-alert hidden" role="alert">
+          <div><span id="alertKind">ALERT</span><time id="alertTime"></time></div>
+          <button id="alertLocate" class="alert-button">LOCATE</button>
+          <button id="alertAcknowledge" class="alert-button light">TEAM ACKNOWLEDGE</button>
+          <button id="alertMute" class="alert-button dark">MUTE</button>
+        </aside>
+        <div class="map-tools">
+          <button id="locateVehicle">LOCATE VEHICLE</button>
+          <button id="setService">SET SERVICE</button>
         </div>
-      </section>
-      <aside class="side-panel">
-        <section class="panel-card vehicle-card">
-          <div class="section-title"><span>Vehicle</span><b id="vehicle-identity">EE</b></div>
-          <dl class="metrics">
-            <div><dt>Status</dt><dd id="vehicle-state">Waiting</dd></div>
-            <div><dt>Speed</dt><dd id="vehicle-speed">—</dd></div>
-            <div><dt>Heading</dt><dd id="vehicle-heading">—</dd></div>
-            <div><dt>GPS</dt><dd id="vehicle-gps">—</dd></div>
-            <div><dt>Update</dt><dd id="vehicle-update">—</dd></div>
-            <div><dt>Service</dt><dd id="vehicle-service">Not set</dd></div>
-            <div id="battery-row" class="hidden"><dt>Phone</dt><dd id="vehicle-battery">—</dd></div>
-          </dl>
+        <div id="serviceHint" class="service-hint hidden">Click the map to place the SERVICE area · Esc to cancel</div>
+      </div>
+
+      <aside class="status-panel">
+        <section class="vehicle-card">
+          <div class="vehicle-title"><span id="vehicleBadge" class="vehicle-badge">EE</span><div><span>VEHICLE</span><strong id="vehicleStatus">WAITING FOR GPS</strong></div></div>
+          <div class="traffic"><i id="trafficGreen"></i><i id="trafficAmber"></i><i id="trafficRed"></i></div>
         </section>
-        <section class="panel-card active-card">
-          <div class="section-title"><span>Messages requiring attention</span><b id="side-count">0</b></div>
-          <div id="active-messages" class="active-messages"><p class="empty">No outstanding messages</p></div>
+        <section class="metric-grid">
+          <div><span>SPEED</span><strong id="speedValue">--</strong><small>km/h</small></div>
+          <div><span>DIRECTION</span><strong id="headingValue">--</strong></div>
+          <div><span>GPS</span><strong id="gpsValue">--</strong><small>accuracy</small></div>
+          <div id="batteryMetric"><span>PHONE</span><strong id="batteryValue">--</strong><small>battery</small></div>
+          <div><span>NOISE</span><strong id="noiseValue">--</strong><small>relative</small></div>
+          <div><span>LAST UPDATE</span><strong id="freshnessValue">--</strong></div>
         </section>
-        <section class="panel-card controls-card">
-          <button id="request-status" class="warning-button">Request crew status</button>
-          <button id="enable-sound" class="primary">Enable sound</button>
-          <div class="button-row">
-            <button id="new-session">Zero / new session</button>
-            <button id="open-events">Events</button>
-          </div>
-          <div class="button-row">
-            <button id="export-csv">CSV</button>
-            <button id="export-gpx">GPX</button>
-          </div>
+        <section id="statusRequestCard" class="request-card hidden"><strong>TEAM REQUESTED CREW STATUS</strong><span>Waiting for OK or SOS</span></section>
+        <section class="message-section">
+          <div class="section-title"><span>CREW MESSAGES</span><b id="outstandingCount">0</b></div>
+          <div id="messageList" class="message-list"><p class="empty">No crew messages</p></div>
         </section>
+        <section class="event-section">
+          <div class="section-title"><span>EVENTS</span><button id="clearSession" class="text-button">NEW SESSION</button></div>
+          <div id="eventList" class="event-list"><p class="empty">No events</p></div>
+        </section>
+        <footer class="panel-footer"><button id="exportCsv">CSV</button><button id="exportGpx">GPX</button><button id="soundToggle">SOUND ON</button></footer>
       </aside>
     </section>
   </main>
 
-  <main id="phone" class="phone hidden">
-    <div id="phone-connection" class="phone-connection offline"><i></i><strong>CONNECTING</strong><span id="phone-queue">0 queued</span></div>
-    <section class="crew-buttons" aria-label="Crew status controls">
-      <button id="sos-button" class="hold-button sos" data-hold="400"><span>SOS</span><small>Hold 0.4 seconds</small><i class="hold-progress"></i></button>
-      <button id="ok-button" class="hold-button ok" data-hold="400"><span>CREW OK</span><small>Hold 0.4 seconds</small><i class="hold-progress"></i></button>
+  <main id="trackerApp" class="tracker-app hidden">
+    <header id="trackerConnection" class="tracker-connection offline"><i></i><strong>CONNECTING</strong></header>
+    <section class="crew-buttons">
+      <button id="sosButton" class="hold-button sos"><span class="hold-content"><strong>SOS</strong><small>HOLD 0.4 s</small></span><i></i></button>
+      <button id="okButton" class="hold-button ok"><span class="hold-content"><strong>CREW OK</strong><small>HOLD 0.4 s</small></span><i></i></button>
     </section>
-    <section id="phone-message" class="phone-message idle" aria-live="assertive">
-      <strong>Ready</strong><span>Last message will appear here</span>
-    </section>
-    <section class="phone-card">
-      <div class="section-title"><span>Vehicle phone</span><button id="phone-settings" class="icon-button" aria-label="Open phone settings">⚙</button></div>
-      <dl class="phone-metrics">
-        <div><dt>GPS state</dt><dd id="phone-gps-state">Starting</dd></div>
-        <div><dt>Last update</dt><dd id="phone-last-update">—</dd></div>
-      </dl>
-      <p id="phone-diagnostic" class="phone-diagnostic">Keep Edge open and the screen awake during tracking.</p>
+    <section id="trackerMessage" class="tracker-message"><strong>READY</strong><span id="trackerMessageDetail">Waiting for GPS</span></section>
+    <section id="phoneStatusRequest" class="phone-request hidden"><strong>TEAM REQUESTS STATUS</strong><span>Press CREW OK or SOS</span></section>
+    <section class="phone-data">
+      <div class="phone-section-title"><span>VEHICLE PHONE</span><button id="phoneSettingsButton" class="icon-button">⚙</button></div>
+      <div class="phone-row"><span>GPS</span><strong id="phoneGps">STARTING</strong></div>
+      <div class="phone-row"><span>LAST UPDATE</span><strong id="phoneFreshness">--</strong></div>
+      <div class="phone-row"><span>SERVER</span><strong id="phoneServer">CONNECTING</strong></div>
+      <div class="phone-row"><span>MICROPHONE</span><strong id="phoneMic">OFF</strong></div>
+      <div class="phone-row"><span>MOTION</span><strong id="phoneMotion">OFF</strong></div>
+      <p id="phoneDiagnostic" class="phone-diagnostic">Keep this page open and the phone powered.</p>
     </section>
   </main>
 
-  <dialog id="settings-dialog" class="modal">
-    <form method="dialog" class="modal-frame" id="settings-form">
-      <header><div><strong>Settings</strong><span>Vehicle, sensors and alerts</span></div><button value="cancel" class="close" aria-label="Close">×</button></header>
-      <div class="settings-grid">
-        <fieldset id="identity-settings"><legend>Vehicle identity</legend>
-          <label>Preset<select id="identity-preset"><option>EE</option><option>OS</option><option>SP</option><option>TK</option><option>OI</option><option>KR</option><option value="CUSTOM">Grey custom</option></select></label>
-          <label>Custom initials<input id="custom-initials" maxlength="3" value="CAR"></label>
-          <div id="identity-preview" class="identity-preview">EE</div>
-        </fieldset>
-        <fieldset id="service-settings"><legend>Service area</legend>
-          <label class="check"><input id="service-enabled" type="checkbox"> Monitor service area</label>
-          <label>Radius (m)<input id="service-radius" type="number" min="5" max="500" step="1"></label>
-          <label>Confirmation (s)<input id="service-confirm" type="number" min="0" max="60" step="1"></label>
-        </fieldset>
-        <fieldset><legend>Microphone</legend>
-          <label class="check"><input id="mic-enabled" type="checkbox"> Noise monitoring</label>
-          <label>Threshold (dBFS)<input id="mic-threshold" type="number" min="-90" max="-1" step="1"></label>
-          <label>Duration (s)<input id="mic-duration" type="number" min="1" max="120" step="1"></label>
-          <div class="button-row"><button id="enable-mic" type="button">Enable microphone</button><button id="stop-mic" type="button">Stop</button></div>
-          <div class="meter"><i id="mic-meter"></i></div>
-          <output id="mic-diagnostics" class="diagnostics">Not tested</output>
-        </fieldset>
-        <fieldset><legend>Motion</legend>
-          <label class="check"><input id="motion-enabled" type="checkbox"> Impact monitoring</label>
-          <label>Threshold (g)<input id="impact-threshold" type="number" min="1.5" max="16" step="0.1"></label>
-          <button id="enable-motion" type="button">Enable motion sensor</button>
-          <output id="motion-diagnostics" class="diagnostics">Not tested</output>
-        </fieldset>
-        <fieldset class="sound-fieldset"><legend>Sounds</legend>
-          <label class="check"><input id="sounds-enabled" type="checkbox"> Sounds enabled</label>
-          <label class="check"><input id="notification-enabled" type="checkbox"> Notifications enabled</label>
-          <label>Notification sound<select id="notification-style"><option value="chime">Two-tone chime</option><option value="ping">Clear ping</option><option value="soft">Soft confirmation</option></select></label>
-          <label>Notification volume<input id="notification-volume" type="range" min="0" max="1" step="0.05"></label>
-          <button id="test-notification" type="button">Test selected notification</button>
-          <label class="check"><input id="alarm-enabled" type="checkbox"> Alarms enabled</label>
-          <label>Alarm sound<select id="alarm-style"><option value="siren">Siren</option><option value="pulse">Urgent pulse</option><option value="bell">Alarm bell</option></select></label>
-          <label>Alarm volume<input id="alarm-volume" type="range" min="0" max="1" step="0.05"></label>
-          <button id="test-alarm" type="button">Test selected alarm</button>
-          <p class="hint">Tests use the value currently shown above—even before Save.</p>
-        </fieldset>
+  <dialog id="settingsDialog">
+    <form method="dialog" class="settings-form">
+      <header><div><p class="eyebrow">TGR-WRT</p><h2>SETTINGS</h2></div><button value="cancel" class="dialog-close" aria-label="Close">×</button></header>
+      <div class="settings-scroll">
+        <section id="viewerOnlySettings">
+          <h3>Vehicle identity</h3>
+          <div id="vehiclePresets" class="vehicle-presets"></div>
+          <label class="field"><span>Custom initials</span><input id="customInitials" maxlength="3" value="CAR"></label>
+          <h3>Service area</h3>
+          <div class="two-col">
+            <label class="field"><span>Diameter (m)</span><input id="serviceDiameter" type="number" min="2" max="5000"></label>
+            <label class="field"><span>Confirm (s)</span><input id="serviceConfirm" type="number" min="1" max="60"></label>
+          </div>
+          <button id="removeService" type="button" class="secondary wide">REMOVE SERVICE AREA</button>
+          <h3>Alert sounds</h3>
+          <label class="field"><span>Notification</span><select id="notificationSound"><option value="double">Double tone</option><option value="soft">Soft chime</option><option value="single">Single tone</option></select></label>
+          <button id="testNotification" type="button" class="secondary">TEST NOTIFICATION</button>
+          <label class="field"><span>Alarm</span><select id="alarmSound"><option value="urgent">Urgent pulse</option><option value="siren">Siren</option><option value="beacon">Beacon</option></select></label>
+          <button id="testAlarm" type="button" class="secondary">TEST ALARM</button>
+        </section>
+        <h3>Phone monitoring</h3>
+        <label class="switch-row"><span><strong>Microphone activity</strong><small>Relative sound level, not calibrated dBA</small></span><input id="microphoneEnabled" type="checkbox"></label>
+        <div class="two-col">
+          <label class="field"><span>Noise threshold</span><input id="noiseThreshold" type="number" min="1" max="100"></label>
+          <label class="field"><span>Duration (s)</span><input id="noiseSeconds" type="number" min="1" max="120"></label>
+        </div>
+        <label class="switch-row"><span><strong>Impact monitoring</strong><small>Experimental; phone mounting can cause vibration</small></span><input id="motionEnabled" type="checkbox"></label>
+        <div class="two-col">
+          <label class="field"><span>Impact (g)</span><input id="impactThreshold" type="number" min="1.2" max="10" step="0.1"></label>
+          <label class="field"><span>Filter (ms)</span><input id="impactFilter" type="number" min="250" max="10000"></label>
+        </div>
+        <div class="diagnostic-box" id="sensorDiagnostic">Sensor diagnostics appear here.</div>
       </div>
-      <footer><button value="cancel">Cancel</button><button id="save-settings" value="default" class="primary">Save settings</button></footer>
+      <footer><button value="cancel" class="secondary">CANCEL</button><button id="saveSettings" value="default" class="primary">SAVE</button></footer>
     </form>
   </dialog>
 
-  <dialog id="events-dialog" class="modal"><section class="modal-frame compact"><header><div><strong>Event history</strong><span>Current server-memory session</span></div><button class="close" aria-label="Close">×</button></header><div id="event-list" class="event-list"></div></section></dialog>
-  <noscript>This application requires JavaScript.</noscript>
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
+  <script src="/app.js?v=3.1.1"></script>
 </body>
 </html>

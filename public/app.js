@@ -1,393 +1,281 @@
-/* TGR-WRT Vehicle Status V3.1 — single viewer/phone client. */
 'use strict';
 
 const $ = (id) => document.getElementById(id);
-const qs = (s, root = document) => root.querySelector(s);
-const qsa = (s, root = document) => [...root.querySelectorAll(s)];
-const clamp = (n, lo, hi) => Math.max(lo, Math.min(hi, Number(n)));
-const esc = (v) => String(v ?? '').replace(/[&<>'"]/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;',"'":'&#39;','"':'&quot;'}[c]));
-const isoNow = () => new Date().toISOString();
-const uid = (prefix = 'msg') => `${prefix}-${Date.now()}-${crypto.getRandomValues(new Uint32Array(1))[0].toString(16)}`;
-const timeText = (value) => value ? new Date(value).toLocaleTimeString([], {hour:'2-digit', minute:'2-digit', second:'2-digit'}) : '—';
-const ageText = (value) => {
-  if (!value) return '—';
-  const seconds = Math.max(0, (Date.now() - new Date(value).getTime()) / 1000);
-  return seconds < 10 ? `${seconds.toFixed(1)} s` : seconds < 60 ? `${Math.round(seconds)} s` : `${Math.floor(seconds / 60)} min`;
-};
-const headingText = (heading) => {
-  if (heading === null || heading === undefined || !Number.isFinite(Number(heading))) return '—';
-  const points = ['N','NE','E','SE','S','SW','W','NW'];
-  const n = ((Number(heading) % 360) + 360) % 360;
-  return `${String(Math.round(n)).padStart(3,'0')}° ${points[Math.round(n / 45) % 8]}`;
+const APP = {
+  version: '3.1.1', role: 'viewer', token: '', ws: null, reconnectTimer: null,
+  reconnectDelay: 1000, connected: false, state: null, config: null,
+  map: null, vehicleMarker: null, routeLine: null, serviceCircle: null, serviceLabel: null,
+  incidentMarkers: new Map(), selectingService: false, muted: false, lastAlertSound: null,
+  watchId: null, latestPosition: null, lastTelemetrySent: 0, battery: null,
+  micStream: null, micContext: null, micAnalyser: null, micTimer: null, noiseLevel: null,
+  noiseAboveSince: 0, engineActive: false,
+  motionHandler: null, motionLastIncident: 0, serviceState: null, serviceCandidateAt: 0,
+  localSettings: {}, holdTimers: new Map(), freshnessTimer: null,
 };
 
-const pathRole = location.pathname.includes('phone') || location.pathname.includes('tracker') ? 'tracker' : location.pathname.includes('viewer') ? 'viewer' : null;
-const state = {
-  role: pathRole,
-  token: '', ws: null, connected: false, reconnectMs: 700, reconnectTimer: null,
-  latest: null, route: [], messages: new Map(), incidents: new Map(), requests: new Map(), events: [],
-  settings: null, identity: {preset:'EE', label:'EE', color:'#e30613', textColor:'#fff'},
-  serviceCenter: null, serviceState: 'unknown', outstanding: 0, trackerOnline: false,
-  map: null, vehicleMarker: null, routeLine: null, serviceCircle: null, serviceLabel: null, incidentLayers: new Map(),
-  setServiceMode: false, lastSentId: null, activeRequestId: null, gpsWatch: null, lastGpsSent: null,
-  mic: {stream:null, context:null, analyser:null, timer:null, loudSince:null},
-  motionHandler: null, lastImpact: 0, audioContext: null, alarmTimer: null, soundsUnlocked: false,
-  messageTimers: new Map()
+const DEFAULTS = {
+  staleSeconds: 15, offlineSeconds: 45, serviceDiameter: 20, serviceConfirmSeconds: 5,
+  serviceHysteresis: 5, noiseThreshold: 70, noiseSeconds: 20, impactThreshold: 3.2,
+  impactFilterMs: 1200, notificationSound: 'double', alarmSound: 'urgent', soundEnabled: true,
+  microphoneEnabled: false, motionEnabled: false,
 };
+const VEHICLES = [
+  {preset:'EE',initials:'EE',color:'#ef1b24'}, {preset:'OS',initials:'OS',color:'#05afe0'},
+  {preset:'SP',initials:'SP',color:'#7434a7'}, {preset:'TK',initials:'TK',color:'#06ac4e'},
+  {preset:'OI',initials:'OI',color:'#f4b713'}, {preset:'KR',initials:'KR',color:'#050505'},
+  {preset:'CUSTOM',initials:'CAR',color:'#747980'},
+];
 
-const defaults = {
-  vehicle:{preset:'EE',customInitials:'CAR'}, service:{enabled:true,radiusM:10,confirmSeconds:10,hysteresisM:5},
-  microphone:{enabled:false,thresholdDbfs:-28,durationSeconds:20}, motion:{enabled:false,impactThresholdG:4.5,cooldownSeconds:20},
-  sounds:{enabled:true,notificationEnabled:true,alarmEnabled:true,notificationStyle:'chime',alarmStyle:'siren',notificationVolume:.55,alarmVolume:.8}
-};
+function formatTime(ts) {
+  if (!ts) return '--';
+  return new Date(ts).toLocaleTimeString([], {hour:'2-digit', minute:'2-digit', second:'2-digit'});
+}
+function escapeHtml(value) {
+  return String(value ?? '').replace(/[&<>'"]/g, (ch) => ({'&':'&amp;','<':'&lt;','>':'&gt;',"'":'&#39;','"':'&quot;'}[ch]));
+}
+function compass(deg) {
+  if (deg === null || deg === undefined || Number.isNaN(Number(deg))) return '--';
+  return ['N','NE','E','SE','S','SW','W','NW'][Math.round(Number(deg) / 45) % 8];
+}
+function metersBetween(a, b) {
+  const R=6371000, dLat=(b.lat-a.lat)*Math.PI/180, dLon=(b.lon-a.lon)*Math.PI/180;
+  const x=Math.sin(dLat/2)**2+Math.cos(a.lat*Math.PI/180)*Math.cos(b.lat*Math.PI/180)*Math.sin(dLon/2)**2;
+  return 2*R*Math.atan2(Math.sqrt(x),Math.sqrt(1-x));
+}
+function localStoreKey(name) { return `tgr-wrt-v31-${name}`; }
+function loadLocalSettings() {
+  try { APP.localSettings = {...DEFAULTS, ...JSON.parse(localStorage.getItem(localStoreKey('settings')) || '{}')}; }
+  catch { APP.localSettings = {...DEFAULTS}; }
+}
+function saveLocalSettings() { localStorage.setItem(localStoreKey('settings'), JSON.stringify(APP.localSettings)); }
 
-function tokenKey(role) { return `tgrwrt-v31-${role}-token`; }
-function getToken(role) {
-  const url = new URL(location.href);
-  const supplied = url.searchParams.get('token');
-  if (supplied) {
-    sessionStorage.setItem(tokenKey(role), supplied);
-    url.searchParams.delete('token');
-    history.replaceState(null, '', url.pathname + (url.search ? url.search : ''));
-    return supplied;
+async function boot() {
+  loadLocalSettings();
+  try { APP.config = await fetch('/config', {cache:'no-store'}).then(r => r.json()); }
+  catch { APP.config = {maptilerKey:'', mapProvider:'osm'}; }
+  const roleButtons = document.querySelectorAll('.role');
+  roleButtons.forEach(button => button.addEventListener('click', () => {
+    APP.role = button.dataset.role;
+    roleButtons.forEach(b => b.classList.toggle('active', b === button));
+    $('tokenInput').value = localStorage.getItem(localStoreKey(`${APP.role}-token`)) || '';
+  }));
+  APP.role = localStorage.getItem(localStoreKey('role')) || 'viewer';
+  const selected = document.querySelector(`.role[data-role="${APP.role}"]`) || roleButtons[0];
+  selected.click();
+  $('connectButton').addEventListener('click', login);
+  $('tokenInput').addEventListener('keydown', e => { if (e.key === 'Enter') login(); });
+  configureCommonActions();
+}
+
+function login() {
+  const token = $('tokenInput').value.trim();
+  if (!token) { $('loginError').textContent = 'Enter the access token.'; return; }
+  APP.token = token;
+  localStorage.setItem(localStoreKey('role'), APP.role);
+  localStorage.setItem(localStoreKey(`${APP.role}-token`), token);
+  $('loginError').textContent = '';
+  $('login').classList.add('hidden');
+  if (APP.role === 'viewer') {
+    $('viewerApp').classList.remove('hidden');
+    initViewer();
+  } else {
+    $('trackerApp').classList.remove('hidden');
+    initTracker();
   }
-  return sessionStorage.getItem(tokenKey(role)) || '';
+  connectWebSocket();
 }
 
-function showLogin() {
-  $('login').classList.remove('hidden');
-  $('login-role').value = state.role || 'viewer';
-  $('login-form').addEventListener('submit', (event) => {
-    event.preventDefault();
-    const role = $('login-role').value;
-    const token = $('login-token').value.trim();
-    if (!token) return;
-    sessionStorage.setItem(tokenKey(role), token);
-    location.href = role === 'tracker' ? '/phone' : '/viewer';
-  });
-}
-
-async function start() {
-  if (!state.role) { showLogin(); return; }
-  state.token = getToken(state.role);
-  if (!state.token) { showLogin(); return; }
-  if (state.role === 'viewer') initViewer(); else initPhone();
-  connect();
-}
-
-function connect() {
-  clearTimeout(state.reconnectTimer);
+function connectWebSocket() {
+  clearTimeout(APP.reconnectTimer);
   const scheme = location.protocol === 'https:' ? 'wss:' : 'ws:';
-  const url = `${scheme}//${location.host}/ws?role=${encodeURIComponent(state.role)}&token=${encodeURIComponent(state.token)}`;
-  let ws;
-  try { ws = new WebSocket(url); } catch { scheduleReconnect(); return; }
-  state.ws = ws;
-  updateConnection(false);
-  ws.addEventListener('open', () => {
-    state.connected = true; state.reconnectMs = 700; updateConnection(true); flushQueue();
+  APP.ws = new WebSocket(`${scheme}//${location.host}/ws?role=${encodeURIComponent(APP.role)}&token=${encodeURIComponent(APP.token)}`);
+  APP.ws.addEventListener('open', () => {
+    APP.connected = true; APP.reconnectDelay = 1000; updateConnectionUi();
   });
-  ws.addEventListener('message', (event) => {
-    try { handleMessage(JSON.parse(event.data)); } catch (error) { console.error('Invalid server message', error); }
+  APP.ws.addEventListener('message', event => {
+    try { handleServerMessage(JSON.parse(event.data)); } catch (error) { console.error(error); }
   });
-  ws.addEventListener('close', (event) => {
-    state.connected = false; updateConnection(false);
+  APP.ws.addEventListener('close', event => {
+    APP.connected = false; updateConnectionUi();
     if (event.code === 4401) {
-      sessionStorage.removeItem(tokenKey(state.role));
-      $('login-error').textContent = 'Access token rejected.';
-      $('viewer').classList.add('hidden'); $('phone').classList.add('hidden'); showLogin();
+      $('loginError').textContent = 'Access denied. Check the selected interface and token.';
+      $('login').classList.remove('hidden'); $('viewerApp').classList.add('hidden'); $('trackerApp').classList.add('hidden');
       return;
     }
-    scheduleReconnect();
+    APP.reconnectTimer = setTimeout(connectWebSocket, APP.reconnectDelay);
+    APP.reconnectDelay = Math.min(APP.reconnectDelay * 1.7, 15000);
   });
-  ws.addEventListener('error', () => ws.close());
-}
-
-function scheduleReconnect() {
-  clearTimeout(state.reconnectTimer);
-  state.reconnectTimer = setTimeout(connect, state.reconnectMs);
-  state.reconnectMs = Math.min(15000, Math.round(state.reconnectMs * 1.7));
 }
 function send(payload) {
-  if (state.ws?.readyState !== WebSocket.OPEN) return false;
-  state.ws.send(JSON.stringify(payload)); return true;
+  if (!APP.ws || APP.ws.readyState !== WebSocket.OPEN) return false;
+  APP.ws.send(JSON.stringify(payload)); return true;
 }
-
-function handleMessage(data) {
-  switch (data.type) {
-    case 'snapshot': applySnapshot(data); break;
-    case 'gps': state.latest = data.point; state.route.push(data.point); state.route = state.route.slice(-10000); updateGpsViews(); break;
-    case 'presence': state.trackerOnline = Boolean(data.trackerOnline); updateConnection(state.connected); break;
-    case 'crew_message': upsertMessage(data.message); state.outstanding = data.outstanding; if (state.role === 'viewer') { renderMessages(); playForMessage(data.message); } break;
-    case 'message_receipt': onReceipt(data); break;
-    case 'message_acknowledged': upsertMessage(data.message); state.outstanding = data.outstanding; onAcknowledged(data.message); break;
-    case 'message_resolved': upsertMessage(data.message); state.outstanding = data.outstanding; renderMessages(); updateAlarmLoop(); break;
-    case 'status_request': state.requests.set(data.request.id, data.request); state.activeRequestId = data.request.id; if (state.role === 'tracker') showPhoneMessage('request','TEAM REQUESTS STATUS','Reply with CREW OK or SOS'); break;
-    case 'status_request_answered': {
-      const req = state.requests.get(data.requestId); if (req) req.answeredAt = isoNow();
-      if (state.role === 'viewer') toast('Crew replied to the status request', 'green', 2000);
-      break;
-    }
-    case 'status_request_cleared': state.requests.delete(data.requestId); if (state.activeRequestId === data.requestId) state.activeRequestId = null; break;
-    case 'settings_updated': state.settings = data.settings; state.identity = data.identity; applySettingsToForm(); updateMapIdentity(); updateSoundState(); break;
-    case 'service_updated': state.serviceCenter = data.center; drawService(); break;
-    case 'service_event': state.serviceState = data.state; state.events.push(data.event); if (state.role === 'viewer') { toast(data.event.label,'green',10000); playSound('notification'); } updateGpsViews(); break;
-    case 'incident_marker': state.incidents.set(data.incident.id, data.incident); drawIncidents(); break;
-    case 'incident_marker_deleted': state.incidents.delete(data.incidentId); drawIncidents(); break;
-    case 'sensor_status': if (state.role === 'viewer') updateSensor(data.sensor, data.value); break;
-  }
-}
-
-function applySnapshot(data) {
-  state.latest = data.latest; state.route = data.route || []; state.settings = data.settings || structuredClone(defaults);
-  state.identity = data.identity || state.identity; state.serviceCenter = data.serviceCenter; state.serviceState = data.serviceState || 'unknown';
-  state.messages = new Map((data.messages || []).map((m) => [m.id,m])); state.incidents = new Map((data.incidents || []).map((m) => [m.id,m]));
-  state.requests = new Map((data.requests || []).map((m) => [m.id,m])); state.events = data.events || []; state.outstanding = data.outstanding || 0;
-  const active = [...state.requests.values()].find((r) => !r.answeredAt); state.activeRequestId = active?.id || null;
-  applySettingsToForm(); updateConnection(state.connected); updateSoundState();
-  if (state.role === 'viewer') { initMapIfReady(); updateGpsViews(); drawIncidents(); renderMessages(); }
-  else {
-    const last = [...state.messages.values()].filter((m) => m.acknowledgedAt).sort((a,b) => new Date(b.acknowledgedAt)-new Date(a.acknowledgedAt))[0];
-    if (last) showPhoneAcknowledged(last);
-    else if (active) showPhoneMessage('request','TEAM REQUESTS STATUS','Reply with CREW OK or SOS');
-    flushQueue();
-  }
-}
-
-function upsertMessage(message) { if (message?.id) state.messages.set(message.id, message); }
-
-function updateConnection(online) {
-  if (state.role === 'viewer') {
-    const el = $('viewer-connection'); if (!el) return;
-    el.className = `pill ${online ? 'online' : 'offline'}`;
-    el.innerHTML = `<i></i>${online ? (state.trackerOnline ? 'Live' : 'Server live / phone offline') : 'Reconnecting'}`;
+function updateConnectionUi() {
+  if (APP.role === 'viewer') {
+    const el=$('viewerConnection'); el.className=`connection-pill ${APP.connected?'online':'offline'}`; el.innerHTML=`<i></i> ${APP.connected?'LIVE':'OFFLINE'}`;
   } else {
-    const el = $('phone-connection'); if (!el) return;
-    el.className = `phone-connection ${online ? 'online' : 'offline'}`;
-    el.querySelector('strong').textContent = online ? 'CONNECTED' : 'RECONNECTING';
-    updateQueueCount();
+    const el=$('trackerConnection'); el.className=`tracker-connection ${APP.connected?'online':'offline'}`; el.innerHTML=`<i></i><strong>${APP.connected?'CONNECTED':'RECONNECTING'}</strong>`;
+    $('phoneServer').textContent = APP.connected ? 'CONNECTED' : 'RECONNECTING';
   }
 }
 
-/* ----------------------------- Viewer ----------------------------- */
+function handleServerMessage(message) {
+  switch (message.type) {
+    case 'snapshot': APP.state = message.state; applySnapshot(); break;
+    case 'telemetry':
+      if (!APP.state) APP.state={}; APP.state.telemetry=message.telemetry; updateTelemetry(message.telemetry); break;
+    case 'connections':
+      if (APP.state) APP.state.connections=message.connections; updateConnectionUi(); break;
+    case 'crew_message':
+      if (APP.role === 'viewer') receiveCrewMessage(message.message, message.incident); break;
+    case 'server_receipt':
+      if (APP.role === 'tracker') showTrackerReceipt(message); break;
+    case 'team_ack':
+      receiveTeamAcknowledgement(message.message); break;
+    case 'status_request':
+      if (APP.state) APP.state.statusRequest=message.request; showStatusRequest(); break;
+    case 'status_answered':
+      setTimeout(() => { $('statusRequestCard').classList.add('hidden'); $('phoneStatusRequest').classList.add('hidden'); }, message.hideAfterMs || 2000); break;
+    case 'service_event':
+      if (APP.role === 'viewer') { showToast(message.event?.label || 'SERVICE STATUS CHANGED'); playSound(APP.localSettings.notificationSound, 'notification'); }
+      break;
+    case 'incident_deleted':
+      removeIncidentMarker(message.id); break;
+    case 'error': console.warn(message.message); break;
+  }
+}
+function applySnapshot() {
+  if (!APP.state) return;
+  if (APP.state.settings) APP.localSettings = {...APP.localSettings, ...APP.state.settings};
+  if (APP.role === 'viewer') {
+    updateMapState(); renderMessages(); renderEvents(); updateVehicleIdentity(); showStatusRequest();
+  } else {
+    if (APP.state.statusRequest?.active) showStatusRequest();
+    restoreTrackerMessage();
+    restartSensorsForSettings();
+  }
+  if (APP.state.telemetry) updateTelemetry(APP.state.telemetry);
+}
+
 function initViewer() {
-  $('viewer').classList.remove('hidden');
-  $('open-settings').onclick = openSettings;
-  $('enable-sound').onclick = enableSounds;
-  $('request-status').onclick = () => send({type:'request_status',id:uid('request')});
-  $('locate-vehicle').onclick = locateVehicle;
-  $('set-service').onclick = () => { state.setServiceMode = true; toast('Click the map to set the service centre','orange',6000); };
-  $('clear-service').onclick = () => send({type:'clear_service'});
-  $('new-session').onclick = () => { if (confirm('Start a new route session? Active messages and incident markers will remain.')) send({type:'new_session'}); };
-  $('open-events').onclick = openEvents;
-  $('export-csv').onclick = exportCsv; $('export-gpx').onclick = exportGpx;
-  $('events-dialog').addEventListener('click', (e) => { if (e.target.classList.contains('close')) $('events-dialog').close(); });
-  setInterval(() => updateGpsViews(), 1000);
-  waitForLeaflet();
-}
-function waitForLeaflet() { if (window.L) initMapIfReady(); else setTimeout(waitForLeaflet,80); }
-async function initMapIfReady() {
-  if (state.map || !window.L || !$('map')) return;
-  state.map = L.map('map', {zoomControl:true}).setView([64.5,26],5);
-  let key = '';
-  try { key = (await fetch('/config',{cache:'no-store'}).then(r=>r.json())).maptilerKey || ''; } catch {}
-  const tileUrl = key ? `https://api.maptiler.com/maps/streets-v2/{z}/{x}/{y}.png?key=${encodeURIComponent(key)}` : 'https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png';
-  L.tileLayer(tileUrl, {maxZoom:20, attribution:key?'© MapTiler © OpenStreetMap contributors':'© OpenStreetMap contributors'}).addTo(state.map);
-  state.routeLine = L.polyline([], {color:'#d80b17',weight:3,opacity:.8}).addTo(state.map);
-  state.map.on('click', (event) => { if (state.setServiceMode) { state.setServiceMode=false; send({type:'set_service',lat:event.latlng.lat,lng:event.latlng.lng}); } });
-  updateGpsViews(); drawService(); drawIncidents();
-}
-function vehicleIcon(point) {
-  const h = Number(point?.heading || 0);
-  return L.divIcon({className:'',iconSize:[44,44],iconAnchor:[22,22],html:`<div class="vehicle-icon" style="--marker-color:${esc(state.identity.color)};--marker-text:${esc(state.identity.textColor)}"><i class="vehicle-arrow" style="transform:rotate(${h}deg)"></i><div class="vehicle-circle">${esc(state.identity.label)}</div></div>`});
-}
-function updateMapIdentity() { if (state.vehicleMarker) state.vehicleMarker.setIcon(vehicleIcon(state.latest)); $('vehicle-identity') && ($('vehicle-identity').textContent=state.identity.label); }
-function updateGpsViews() {
-  const p = state.latest;
-  if (state.role === 'viewer') {
-    $('vehicle-identity').textContent = state.identity.label;
-    $('vehicle-speed').textContent = p ? `${Math.round(p.speedKph || 0)} km/h` : '—';
-    $('vehicle-heading').textContent = p ? headingText(p.heading) : '—';
-    $('vehicle-gps').textContent = p ? `±${Math.round(p.accuracy || 0)} m` : '—';
-    $('vehicle-update').textContent = p ? ageText(p.receivedAt || p.timestamp) : '—';
-    $('vehicle-state').textContent = !p ? 'Waiting' : (p.speedKph || 0) > 5 ? 'Moving' : 'Stopped';
-    $('vehicle-service').textContent = !state.serviceCenter ? 'Not set' : state.serviceState === 'inside' ? 'Inside' : state.serviceState === 'outside' ? 'Outside' : 'Checking';
+  if (!APP.map && window.L) {
+    APP.map = L.map('map', {zoomControl:true, preferCanvas:true}).setView([64.5,26],5);
+    const key=APP.config?.maptilerKey;
+    if (key) L.tileLayer(`https://api.maptiler.com/maps/streets-v2/{z}/{x}/{y}.png?key=${encodeURIComponent(key)}`, {tileSize:512,zoomOffset:-1,maxZoom:20,attribution:'© MapTiler © OpenStreetMap contributors'}).addTo(APP.map);
+    else L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {maxZoom:19,attribution:'© OpenStreetMap contributors'}).addTo(APP.map);
+    APP.routeLine=L.polyline([], {color:'#ed1b24',weight:4,opacity:.78}).addTo(APP.map);
+    APP.map.on('click', event => {
+      if (!APP.selectingService) return;
+      APP.selectingService=false; $('serviceHint').classList.add('hidden');
+      send({type:'set_service',lat:event.latlng.lat,lon:event.latlng.lng,diameter:Number($('serviceDiameter').value)||APP.localSettings.serviceDiameter});
+    });
+  } else if (!window.L) {
+    $('map').innerHTML='<div style="display:grid;place-items:center;height:100%;color:#222;font-weight:800">Map library unavailable. GPS and alerts remain active.</div>';
   }
-  if (!state.map || !p) return;
-  const latlng = [p.lat,p.lng];
-  if (!state.vehicleMarker) { state.vehicleMarker=L.marker(latlng,{icon:vehicleIcon(p),zIndexOffset:1000}).addTo(state.map); state.map.setView(latlng,16); }
-  else { state.vehicleMarker.setLatLng(latlng).setIcon(vehicleIcon(p)); }
-  state.routeLine?.setLatLngs(state.route.map((r)=>[r.lat,r.lng]));
-  drawService();
+  $('settingsButton').addEventListener('click', openSettings);
+  $('requestStatus').addEventListener('click', () => send({type:'request_status'}));
+  $('locateVehicle').addEventListener('click', locateVehicle);
+  $('setService').addEventListener('click', () => { APP.selectingService=true; $('serviceHint').classList.remove('hidden'); });
+  $('alertLocate').addEventListener('click', locateVehicle);
+  $('alertAcknowledge').addEventListener('click', () => {
+    const id=$('primaryAlert').dataset.messageId; if(id) send({type:'acknowledge',id});
+  });
+  $('alertMute').addEventListener('click', () => { APP.muted=true; $('primaryAlert').classList.add('hidden'); });
+  $('clearSession').addEventListener('click', () => { if(confirm('Start a new session? Route, messages and event history will be cleared.')) send({type:'new_session'}); });
+  $('exportCsv').addEventListener('click', exportCsv); $('exportGpx').addEventListener('click', exportGpx);
+  $('soundToggle').addEventListener('click', () => { APP.localSettings.soundEnabled=!APP.localSettings.soundEnabled; saveLocalSettings(); $('soundToggle').textContent=APP.localSettings.soundEnabled?'SOUND ON':'SOUND OFF'; });
+  APP.freshnessTimer=setInterval(updateFreshness,1000);
 }
-function locateVehicle() { if (state.map && state.latest) state.map.setView([state.latest.lat,state.latest.lng],Math.max(state.map.getZoom(),16),{animate:true}); }
-function drawService() {
-  if (!state.map) return;
-  if (state.serviceCircle) state.serviceCircle.remove(); if (state.serviceLabel) state.serviceLabel.remove();
-  state.serviceCircle=state.serviceLabel=null; if (!state.serviceCenter) return;
-  const radius = Number(state.settings?.service?.radiusM || 10);
-  const c = [state.serviceCenter.lat,state.serviceCenter.lng];
-  state.serviceCircle=L.circle(c,{radius,color:'#16a45b',weight:2,fillColor:'#37c879',fillOpacity:.20}).addTo(state.map);
-  state.serviceLabel=L.marker(c,{interactive:false,icon:L.divIcon({className:'service-label',html:'SERVICE',iconSize:[60,16],iconAnchor:[30,22]})}).addTo(state.map);
+function updateMapState() {
+  if (!APP.state || !APP.map) return;
+  const route=APP.state.route||[]; APP.routeLine?.setLatLngs(route.map(p=>[p.lat,p.lon]));
+  if (APP.state.telemetry) setVehicleMarker(APP.state.telemetry);
+  setServiceLayer(APP.state.service);
+  const live=new Set(); (APP.state.incidents||[]).forEach(i=>{live.add(i.id); setIncidentMarker(i);});
+  for (const id of APP.incidentMarkers.keys()) if(!live.has(id)) removeIncidentMarker(id);
 }
-function drawIncidents() {
-  if (!state.map) return;
-  for (const layer of state.incidentLayers.values()) layer.remove(); state.incidentLayers.clear();
-  for (const incident of state.incidents.values()) {
-    const p=incident.position; if (!p?.lat || !p?.lng) continue;
-    const cls=incident.incidentType==='sos'?'sos':'';
-    const icon=L.divIcon({className:'',html:`<div class="incident-dot ${cls}"></div>`,iconSize:[22,22],iconAnchor:[11,22]});
-    const marker=L.marker([p.lat,p.lng],{icon,zIndexOffset:900}).addTo(state.map);
-    marker.bindPopup(`<div class="incident-popup"><strong>${esc(incident.label)}</strong><br><small>${esc(new Date(incident.createdAt).toLocaleString())}</small><br><span>${Number(p.lat).toFixed(6)}, ${Number(p.lng).toFixed(6)}</span><br><button onclick="window.deleteIncidentMarker('${esc(incident.id)}')">Delete marker</button><p><small>Deleting this marker does not acknowledge or resolve the alarm.</small></p></div>`);
-    state.incidentLayers.set(incident.id,marker);
-  }
+function vehicleIcon(vehicle, heading=0) {
+  const initials=escapeHtml(vehicle?.initials||'CAR'), color=vehicle?.color||'#777';
+  return L.divIcon({className:'car-div-icon',iconSize:[48,62],iconAnchor:[24,37],html:`<div class="heading-arrow" style="transform:translate(-50%,-32px) rotate(${Number(heading)||0}deg)"></div><div class="car-marker" style="background:${escapeHtml(color)}">${initials}</div>`});
 }
-window.deleteIncidentMarker=(id)=>{ if(confirm('Delete only this incident-location marker? The alarm and event history will remain.')) send({type:'delete_incident_marker',incidentId:id}); };
-function renderMessages() {
-  if (state.role !== 'viewer') return;
-  const messages=[...state.messages.values()].sort((a,b)=>new Date(b.createdAt)-new Date(a.createdAt));
-  const outstanding=messages.filter((m)=>m.requiresAcknowledgement&&!m.acknowledgedAt);
-  state.outstanding=outstanding.length;
-  $('unack-count').textContent=`Unacknowledged ${state.outstanding}`; $('side-count').textContent=String(state.outstanding);
-  $('unack-count').classList.toggle('urgent',outstanding.some((m)=>m.messageType==='sos'||m.messageType==='incident'));
-  const active=messages.filter((m)=>!m.resolvedAt && (!m.acknowledgedAt || m.messageType==='sos'||m.messageType==='incident'));
-  $('active-messages').innerHTML=active.length?active.map(messageCard).join(''):'<p class="empty">No outstanding messages</p>';
-  const major=active.filter((m)=>!m.acknowledgedAt).slice(0,3);
-  $('alert-stack').innerHTML=major.map((m)=>alertCard(m)).join('');
-  qsa('[data-ack]').forEach((b)=>b.onclick=()=>send({type:'acknowledge_message',messageId:b.dataset.ack}));
-  qsa('[data-resolve]').forEach((b)=>b.onclick=()=>send({type:'resolve_message',messageId:b.dataset.resolve}));
-  qsa('[data-locate]').forEach((b)=>b.onclick=()=>locateMessage(b.dataset.locate));
-  updateAlarmLoop();
+function setVehicleMarker(t) {
+  if(!APP.map||!window.L)return; const vehicle=APP.state?.vehicle||VEHICLES[0];
+  if(!APP.vehicleMarker){APP.vehicleMarker=L.marker([t.lat,t.lon],{icon:vehicleIcon(vehicle,t.heading),zIndexOffset:1000}).addTo(APP.map);APP.map.setView([t.lat,t.lon],15);}
+  else{APP.vehicleMarker.setLatLng([t.lat,t.lon]);APP.vehicleMarker.setIcon(vehicleIcon(vehicle,t.heading));}
 }
-function messageCard(m) {
-  const kind=esc(m.messageType), ack=m.acknowledgedAt?'Team acknowledged':'Needs Team Acknowledgement';
-  return `<article class="message-item ${kind} ${m.acknowledgedAt?'':'unack'}"><header><span>${esc(m.vehicle?.label||state.identity.label)} | ${esc(m.label)}</span><time>${timeText(m.createdAt)}</time></header><small>${ack}${m.resolvedAt?' · Resolved':''}</small><div class="actions">${!m.acknowledgedAt?`<button data-ack="${esc(m.id)}" class="primary">Team acknowledge</button>`:''}${m.position?`<button data-locate="${esc(m.id)}">Locate</button>`:''}${m.acknowledgedAt&&['sos','incident'].includes(m.messageType)&&!m.resolvedAt?`<button data-resolve="${esc(m.id)}">Resolve</button>`:''}</div></article>`;
+function setServiceLayer(service) {
+  if(!APP.map)return; if(APP.serviceCircle){APP.map.removeLayer(APP.serviceCircle);APP.map.removeLayer(APP.serviceLabel);APP.serviceCircle=APP.serviceLabel=null;}
+  if(!service)return;
+  APP.serviceCircle=L.circle([service.lat,service.lon],{radius:service.diameter/2,color:'#0b9a4b',weight:2,fillColor:'#14b85b',fillOpacity:.18}).addTo(APP.map);
+  APP.serviceLabel=L.marker([service.lat,service.lon],{interactive:false,icon:L.divIcon({className:'service-label',html:'SERVICE',iconSize:[70,18],iconAnchor:[35,-12]})}).addTo(APP.map);
 }
-function alertCard(m) {
-  const ok=m.messageType==='crew_ok'; return `<article class="map-alert ${ok?'ok':''} ${m.messageType} ${m.acknowledgedAt?'':'unack'}"><header><span>${esc(m.vehicle?.label||state.identity.label)} | ${esc(m.label)}</span><time>${timeText(m.createdAt)}</time></header><p>Team Acknowledgement required</p><button data-ack="${esc(m.id)}">Team acknowledge</button></article>`;
+function setIncidentMarker(incident) {
+  if(!APP.map||APP.incidentMarkers.has(incident.id))return;
+  const icon=L.divIcon({className:'incident-div-icon',iconSize:[30,30],iconAnchor:[15,28],html:'<div class="incident-pin"><span>!</span></div>'});
+  const marker=L.marker([incident.lat,incident.lon],{icon,zIndexOffset:900}).addTo(APP.map);
+  marker.bindPopup(`<div class="incident-popup"><strong>${escapeHtml(incident.label)}</strong><p>${formatTime(incident.timestamp)}</p><button data-incident-id="${escapeHtml(incident.id)}">DELETE LOCATION</button></div>`);
+  marker.on('popupopen',()=>{const b=document.querySelector(`[data-incident-id="${CSS.escape(incident.id)}"]`);if(b)b.onclick=()=>send({type:'delete_incident',id:incident.id});});
+  APP.incidentMarkers.set(incident.id,marker);
 }
-function locateMessage(id) { const p=state.messages.get(id)?.position; if(p&&state.map) state.map.setView([p.lat,p.lng],17,{animate:true}); }
-function playForMessage(m) { if(m.messageType==='crew_ok') playSound('notification'); else playSound('alarm'); }
-function onAcknowledged(message) {
-  if (state.role==='tracker') showPhoneAcknowledged(message);
-  else { toast(`Team acknowledged ${message.label}`,'green',4000); playSound('notification'); renderMessages(); }
-}
-function openEvents() {
-  $('event-list').innerHTML=state.events.length?[...state.events].reverse().map((e)=>`<div class="event-row"><time>${esc(new Date(e.createdAt).toLocaleString())}</time><strong>${esc(e.label)}</strong></div>`).join(''):'<p class="empty">No events in this session.</p>';
-  $('events-dialog').showModal();
-}
-function toast(text,tone='green',duration=5000) { if(state.role!=='viewer')return; const el=document.createElement('div'); el.className=`toast ${tone==='orange'?'orange':''}`; el.textContent=text; $('toast-stack').append(el); setTimeout(()=>el.remove(),duration); }
+function removeIncidentMarker(id){const marker=APP.incidentMarkers.get(id);if(marker&&APP.map)APP.map.removeLayer(marker);APP.incidentMarkers.delete(id);}
+function locateVehicle(){const t=APP.state?.telemetry;if(t&&APP.map)APP.map.flyTo([t.lat,t.lon],Math.max(APP.map.getZoom(),16));}
+function updateVehicleIdentity(){const v=APP.state?.vehicle||VEHICLES[0], b=$('vehicleBadge');b.textContent=v.initials;b.style.background=v.color;if(APP.state?.telemetry)setVehicleMarker(APP.state.telemetry);}
 
-/* ------------------------------ Phone ----------------------------- */
-function initPhone() {
-  $('phone').classList.remove('hidden');
-  setupHoldButton($('sos-button'),'sos'); setupHoldButton($('ok-button'),'crew_ok');
-  $('phone-settings').onclick=openSettings;
-  setInterval(()=>{ $('phone-last-update').textContent=state.lastGpsSent?ageText(state.lastGpsSent):'—'; },1000);
-  startGps();
-}
-function setupHoldButton(button,kind) {
-  let timer=null, completed=false;
-  const cancel=()=>{clearTimeout(timer);timer=null;button.classList.remove('holding');};
-  const begin=(event)=>{event.preventDefault();completed=false;cancel();button.classList.add('holding');timer=setTimeout(()=>{completed=true;button.classList.remove('holding');button.classList.add('sent');setTimeout(()=>button.classList.remove('sent'),280);sendCrew(kind);},400);};
-  button.addEventListener('pointerdown',begin); button.addEventListener('pointerup',cancel); button.addEventListener('pointercancel',cancel); button.addEventListener('pointerleave',(e)=>{if(e.buttons)cancel();});
-  button.addEventListener('contextmenu',(e)=>e.preventDefault());
-}
-function queueKey(){return'tgrwrt-v31-outbox';}
-function readQueue(){try{return JSON.parse(localStorage.getItem(queueKey())||'[]').filter((x)=>x&&x.id);}catch{return[];}}
-function writeQueue(items){localStorage.setItem(queueKey(),JSON.stringify(items.slice(-50)));updateQueueCount();}
-function updateQueueCount(){if($('phone-queue'))$('phone-queue').textContent=`${readQueue().length} queued`;}
-function sendCrew(kind) {
-  unlockAudio(); if(kind==='crew_ok') playConfirmation();
-  const id=uid(kind), payload={type:'crew_message',id,messageType:kind,createdAt:isoNow(),position:state.latest,requestId:state.activeRequestId};
-  state.lastSentId=id; const queue=readQueue();queue.push(payload);writeQueue(queue);
-  showPhoneMessage('sending',kind==='sos'?'SENDING SOS…':'SENDING CREW OK…','Waiting for server receipt'); flushQueue();
-}
-function flushQueue(){if(!state.connected)return;for(const item of readQueue())send(item);}
-function onReceipt(data){
-  const queued=readQueue(), sent=queued.find((x)=>x.id===data.messageId);
-  writeQueue(queued.filter((x)=>x.id!==data.messageId));
-  if(state.role==='tracker'&&data.messageId===state.lastSentId){
-    const m=state.messages.get(data.messageId), kind=sent?.messageType||m?.messageType;
-    showPhoneMessage('delivered',kind==='sos'?'SOS DELIVERED':'CREW OK DELIVERED','Waiting for Team Acknowledgement');
+function updateTelemetry(t) {
+  if(APP.role==='viewer'){
+    const kmh=t.speed==null?null:t.speed*3.6; $('speedValue').textContent=kmh==null?'--':Math.round(kmh); $('headingValue').textContent=compass(t.heading);
+    $('gpsValue').textContent=t.accuracy==null?'--':`${Math.round(t.accuracy)} m`; $('noiseValue').textContent=t.noise==null?'--':Math.round(t.noise);
+    if(t.battery==null)$('batteryMetric').classList.add('hidden');else{$('batteryMetric').classList.remove('hidden');$('batteryValue').textContent=`${Math.round(t.battery)}%`;}
+    setVehicleMarker(t); if(APP.routeLine&&APP.state?.route)APP.routeLine.setLatLngs(APP.state.route.map(p=>[p.lat,p.lon])); updateFreshness();
+    evaluateViewerStatus(t);
+  }else{
+    APP.latestPosition={lat:t.lat,lon:t.lon}; $('phoneFreshness').textContent='NOW';
   }
 }
-function showPhoneMessage(tone,title,subtitle){const el=$('phone-message');if(!el)return;el.className=`phone-message ${tone}`;el.innerHTML=`<strong>${esc(title)}</strong><span>${esc(subtitle)}</span>`;}
-function showPhoneAcknowledged(message){
-  state.lastSentId=message.id;showPhoneMessage('acknowledged','TEAM ACKNOWLEDGED',`${message.label} · ${timeText(message.acknowledgedAt)}`);
-  clearTimeout(state.messageTimers.get('phone-ack'));state.messageTimers.set('phone-ack',setTimeout(()=>showPhoneMessage('idle','Ready','Last Team Acknowledgement received'),10000));
-}
-function startGps(){
-  if(!navigator.geolocation){$('phone-gps-state').textContent='Unavailable';$('phone-diagnostic').textContent='This browser does not expose geolocation.';return;}
-  if(state.gpsWatch!==null)return;$('phone-gps-state').textContent='Requesting permission';
-  state.gpsWatch=navigator.geolocation.watchPosition((pos)=>{
-    const c=pos.coords;const p={type:'gps',lat:c.latitude,lng:c.longitude,accuracy:c.accuracy,speedKph:Number.isFinite(c.speed)?c.speed*3.6:0,heading:Number.isFinite(c.heading)?c.heading:null,timestamp:new Date(pos.timestamp).toISOString()};
-    state.latest={...p,receivedAt:isoNow()};state.lastGpsSent=isoNow();$('phone-gps-state').textContent=`Active ±${Math.round(c.accuracy)} m`;if(state.connected)send(p);
-  },(error)=>{$('phone-gps-state').textContent='GPS error';$('phone-diagnostic').textContent=`GPS ${error.code}: ${error.message}`;},{enableHighAccuracy:true,maximumAge:1000,timeout:15000});
+function updateFreshness(){const t=APP.state?.telemetry;if(!t)return;const age=Math.max(0,Math.round((Date.now()-t.timestamp)/1000));if(APP.role==='viewer')$('freshnessValue').textContent=age<2?'NOW':`${age}s`;else $('phoneFreshness').textContent=age<2?'NOW':`${age}s`;}
+function evaluateViewerStatus(t){const age=(Date.now()-t.timestamp)/1000, speed=(t.speed||0)*3.6;let text='STOPPED',color='amber';if(age>APP.localSettings.offlineSeconds){text='OFFLINE';color='red';}else if(speed>3){text='MOVING';color='green';}else if(APP.state?.service&&metersBetween(t,APP.state.service)<=APP.state.service.diameter/2){text='IN SERVICE';color='green';}
+  $('vehicleStatus').textContent=text;['Green','Amber','Red'].forEach(k=>$(`traffic${k}`).className='');$(`traffic${color[0].toUpperCase()+color.slice(1)}`).className=`on ${color}`;
 }
 
-/* ----------------------------- Settings --------------------------- */
-function openSettings(){applySettingsToForm();$('settings-dialog').showModal();}
-function settingsValueFromForm(){
-  return {vehicle:{preset:$('identity-preset').value,customInitials:$('custom-initials').value.toUpperCase().replace(/[^A-Z0-9]/g,'').slice(0,3)||'CAR'},service:{enabled:$('service-enabled').checked,radiusM:Number($('service-radius').value),confirmSeconds:Number($('service-confirm').value),hysteresisM:Number(state.settings?.service?.hysteresisM||5)},microphone:{enabled:$('mic-enabled').checked,thresholdDbfs:Number($('mic-threshold').value),durationSeconds:Number($('mic-duration').value)},motion:{enabled:$('motion-enabled').checked,impactThresholdG:Number($('impact-threshold').value),cooldownSeconds:Number(state.settings?.motion?.cooldownSeconds||20)},sounds:{enabled:$('sounds-enabled').checked,notificationEnabled:$('notification-enabled').checked,alarmEnabled:$('alarm-enabled').checked,notificationStyle:$('notification-style').value,alarmStyle:$('alarm-style').value,notificationVolume:Number($('notification-volume').value),alarmVolume:Number($('alarm-volume').value)}};
-}
-function applySettingsToForm(){
-  const s=state.settings||defaults;$('identity-preset').value=s.vehicle.preset;$('custom-initials').value=s.vehicle.customInitials;$('service-enabled').checked=s.service.enabled;$('service-radius').value=s.service.radiusM;$('service-confirm').value=s.service.confirmSeconds;$('mic-enabled').checked=s.microphone.enabled;$('mic-threshold').value=s.microphone.thresholdDbfs;$('mic-duration').value=s.microphone.durationSeconds;$('motion-enabled').checked=s.motion.enabled;$('impact-threshold').value=s.motion.impactThresholdG;$('sounds-enabled').checked=s.sounds.enabled;$('notification-enabled').checked=s.sounds.notificationEnabled;$('notification-style').value=s.sounds.notificationStyle;$('notification-volume').value=s.sounds.notificationVolume;$('alarm-enabled').checked=s.sounds.alarmEnabled;$('alarm-style').value=s.sounds.alarmStyle;$('alarm-volume').value=s.sounds.alarmVolume;updateIdentityPreview();
-  const viewerOnly=state.role!=='viewer';$('identity-settings').classList.toggle('hidden',viewerOnly);$('service-settings').classList.toggle('hidden',viewerOnly);
-}
-function updateIdentityPreview(){const palette={EE:['#e30613','#fff'],OS:['#00a9df','#fff'],SP:['#7337a6','#fff'],TK:['#00a94f','#fff'],OI:['#f5bd00','#111'],KR:['#111','#fff'],CUSTOM:['#70757d','#fff']};const p=$('identity-preset').value,[bg,fg]=palette[p];const el=$('identity-preview');el.textContent=p==='CUSTOM'?($('custom-initials').value||'CAR').slice(0,3).toUpperCase():p;el.style.background=bg;el.style.color=fg;}
-function bindSettings(){
-  $('settings-form').addEventListener('submit',(event)=>{event.preventDefault();const next=settingsValueFromForm();if(state.role==='viewer')send({type:'update_settings',settings:next});else{state.settings={...(state.settings||defaults),microphone:next.microphone,motion:next.motion,sounds:next.sounds};localStorage.setItem('tgrwrt-v31-phone-settings',JSON.stringify({microphone:next.microphone,motion:next.motion}));}updateSoundState();$('settings-dialog').close();});
-  $('settings-dialog').addEventListener('click',(e)=>{if(e.target.classList.contains('close'))$('settings-dialog').close();});
-  $('identity-preset').onchange=updateIdentityPreview;$('custom-initials').oninput=updateIdentityPreview;
-  $('enable-mic').onclick=enableMicrophone;$('stop-mic').onclick=stopMicrophone;$('enable-motion').onclick=enableMotion;
-  // Important V3.1 fix: tests read the live form value, not the last-saved settings object.
-  $('test-notification').onclick=()=>{unlockAudio();playSound('notification',settingsValueFromForm().sounds);};
-  $('test-alarm').onclick=()=>{unlockAudio();playSound('alarm',settingsValueFromForm().sounds,true);};
-}
+function receiveCrewMessage(message, incident){if(!APP.state)APP.state={};APP.state.pendingMessages=APP.state.pendingMessages||[];if(!APP.state.pendingMessages.some(m=>m.id===message.id))APP.state.pendingMessages.push(message);if(incident){APP.state.incidents=APP.state.incidents||[];APP.state.incidents.push(incident);setIncidentMarker(incident);}renderMessages();showPrimaryAlert();}
+function receiveTeamAcknowledgement(message){if(APP.state?.pendingMessages){const current=APP.state.pendingMessages.find(m=>m.id===message.id);if(current)Object.assign(current,message);}if(APP.role==='tracker'){const panel=$('trackerMessage');panel.className='tracker-message acknowledged';panel.innerHTML=`<strong>TEAM ACKNOWLEDGED ${escapeHtml(message.kind)}</strong><span>${formatTime(message.acknowledgedAt)} · Team knows about your message</span>`;playSound('double','notification');setTimeout(()=>panel.classList.remove('acknowledged'),6000);}else{renderMessages();showPrimaryAlert();}}
+function showTrackerReceipt(message){const panel=$('trackerMessage'), label=message.kind==='OK'?'CREW OK SENT':'SOS SENT';panel.className=`tracker-message ${message.kind==='SOS'?'alarm':''}`;panel.innerHTML=`<strong>${label}</strong><span>Delivered to server · waiting for Team Acknowledgement</span>`;if(message.kind==='OK')playSound('double','notification');}
+function renderMessages(){const list=$('messageList');if(!list||!APP.state)return;const messages=[...(APP.state.pendingMessages||[])].sort((a,b)=>b.timestamp-a.timestamp);if(!messages.length){list.innerHTML='<p class="empty">No crew messages</p>';}
+  else list.innerHTML=messages.map(m=>`<article class="message-card ${m.kind.toLowerCase()} ${m.acknowledged?'acknowledged':''}"><header><span>${escapeHtml(m.label)}</span><time>${formatTime(m.timestamp)}</time></header><p>${m.acknowledged?`Team acknowledged ${formatTime(m.acknowledgedAt)}`:'REQUIRES TEAM ACKNOWLEDGEMENT'}</p><div class="message-actions"><button class="ack" data-ack="${escapeHtml(m.id)}">${m.acknowledged?'ACKNOWLEDGED':'TEAM ACKNOWLEDGE'}</button>${m.resolved?'':`<button data-resolve="${escapeHtml(m.id)}">RESOLVE</button>`}</div></article>`).join('');
+  list.querySelectorAll('[data-ack]').forEach(b=>b.onclick=()=>send({type:'acknowledge',id:b.dataset.ack}));list.querySelectorAll('[data-resolve]').forEach(b=>b.onclick=()=>send({type:'resolve',id:b.dataset.resolve}));
+  const outstanding=messages.filter(m=>!m.acknowledged), count=$('outstandingCount');count.textContent=outstanding.length;count.classList.toggle('urgent',outstanding.some(m=>m.kind==='SOS'||m.kind==='INCIDENT'));showPrimaryAlert();}
+function showPrimaryAlert(){if(APP.role!=='viewer'||!APP.state)return;const pending=(APP.state.pendingMessages||[]).filter(m=>!m.acknowledged).sort((a,b)=>{const p=x=>x.kind==='SOS'?3:x.kind==='INCIDENT'?2:1;return p(b)-p(a)||b.timestamp-a.timestamp;});const panel=$('primaryAlert');if(!pending.length||APP.muted){panel.classList.add('hidden');return;}const m=pending[0];panel.dataset.messageId=m.id;panel.className=`primary-alert ${m.kind==='SOS'?'sos':m.kind==='OK'?'ok':''}`;$('alertKind').textContent=m.label;$('alertTime').textContent=formatTime(m.timestamp);panel.classList.remove('hidden');if(APP.lastAlertSound!==m.id){APP.lastAlertSound=m.id;playSound(m.kind==='OK'?APP.localSettings.notificationSound:APP.localSettings.alarmSound,m.kind==='OK'?'notification':'alarm');}}
+function renderEvents(){const list=$('eventList');if(!list||!APP.state)return;const events=[...(APP.state.events||[])].reverse().slice(0,80);list.innerHTML=events.length?events.map(e=>`<div class="event-item"><span>${escapeHtml(e.label)}</span><span>${formatTime(e.timestamp)}</span></div>`).join(''):'<p class="empty">No events</p>';}
+function showStatusRequest(){const active=APP.state?.statusRequest?.active;$('statusRequestCard').classList.toggle('hidden',!active);$('phoneStatusRequest').classList.toggle('hidden',!active);}
+function showToast(label){const host=document.querySelector('.map-wrap');if(!host)return;const toast=document.createElement('div');toast.className='map-toast';toast.textContent=label;host.appendChild(toast);setTimeout(()=>toast.remove(),10000);}
+function restoreTrackerMessage(){const messages=[...(APP.state?.pendingMessages||[])].sort((a,b)=>b.timestamp-a.timestamp);if(!messages.length)return;const m=messages[0],panel=$('trackerMessage');if(m.acknowledged){panel.className='tracker-message acknowledged';panel.innerHTML=`<strong>TEAM ACKNOWLEDGED ${escapeHtml(m.kind)}</strong><span>${formatTime(m.acknowledgedAt)} · Team knows about your message</span>`;}else{panel.className=`tracker-message ${m.kind==='SOS'?'alarm':''}`;panel.innerHTML=`<strong>${escapeHtml(m.label)} SENT</strong><span>Delivered to server · waiting for Team Acknowledgement</span>`;}}
 
-/* ------------------------- Microphone/motion ----------------------- */
-async function enableMicrophone(){
-  const out=$('mic-diagnostics');out.textContent='Checking browser and policy…';
-  if(!window.isSecureContext){out.textContent='Blocked: microphone requires HTTPS (or localhost).';return;}
-  if(!navigator.mediaDevices?.getUserMedia){out.textContent='Unsupported: navigator.mediaDevices.getUserMedia is unavailable in this Edge build/policy.';return;}
-  let permission='unknown';try{permission=(await navigator.permissions.query({name:'microphone'})).state;}catch{}
-  try{
-    stopMicrophone();
-    const stream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false},video:false});
-    const AudioCtx=window.AudioContext||window.webkitAudioContext;const ctx=new AudioCtx();await ctx.resume();
-    const source=ctx.createMediaStreamSource(stream),analyser=ctx.createAnalyser();analyser.fftSize=2048;analyser.smoothingTimeConstant=.75;source.connect(analyser);
-    state.mic={stream,context:ctx,analyser,timer:null,loudSince:null};const samples=new Float32Array(analyser.fftSize);
-    state.mic.timer=setInterval(()=>{analyser.getFloatTimeDomainData(samples);let sum=0;for(const v of samples)sum+=v*v;const rms=Math.sqrt(sum/samples.length);const db=Math.max(-100,20*Math.log10(rms||1e-5));const pct=clamp((db+70)/69*100,0,100);$('mic-meter').style.width=`${pct}%`;out.textContent=`Active · ${db.toFixed(1)} dBFS\nPermission: ${permission}\nAudio is processed locally and is not recorded.`;const cfg=settingsValueFromForm().microphone;if(db>=cfg.thresholdDbfs){state.mic.loudSince??=Date.now();if(Date.now()-state.mic.loudSince>=cfg.durationSeconds*1000)send({type:'sensor_status',sensor:'microphone',state:'high',dbfs:Number(db.toFixed(1))});}else{state.mic.loudSince=null;send({type:'sensor_status',sensor:'microphone',state:'low',dbfs:Number(db.toFixed(1))});}},250);
-  }catch(error){
-    const reasons={NotAllowedError:'Permission denied or blocked by company policy. In Edge: site info → Permissions → Microphone, then reload.',NotFoundError:'No microphone input device is available.',NotReadableError:'Microphone is busy, disabled by Android, or blocked by device policy.',SecurityError:'Browser/device security policy blocked microphone access.',AbortError:'Microphone start was interrupted. Reload and try again.',OverconstrainedError:'The requested audio constraints are not available.'};
-    out.textContent=`${error.name||'Microphone error'}: ${reasons[error.name]||error.message||'Unknown failure'}\nSecure context: ${window.isSecureContext}\nMediaDevices: ${Boolean(navigator.mediaDevices)}`;
-    send({type:'sensor_status',sensor:'microphone',state:'error',error:error.name||'Error'});
-  }
-}
-function stopMicrophone(){const m=state.mic;if(m.timer)clearInterval(m.timer);m.stream?.getTracks().forEach((t)=>t.stop());m.context?.close?.();state.mic={stream:null,context:null,analyser:null,timer:null,loudSince:null};if($('mic-meter'))$('mic-meter').style.width='0';}
-async function enableMotion(){
-  const out=$('motion-diagnostics');try{if(typeof DeviceMotionEvent==='undefined')throw new Error('DeviceMotionEvent is unavailable in this browser/policy.');if(typeof DeviceMotionEvent.requestPermission==='function'){const result=await DeviceMotionEvent.requestPermission();if(result!=='granted')throw new Error('Motion permission was not granted.');}if(state.motionHandler)window.removeEventListener('devicemotion',state.motionHandler);state.motionHandler=(event)=>{const a=event.accelerationIncludingGravity;if(!a)return;const g=Math.sqrt((a.x||0)**2+(a.y||0)**2+(a.z||0)**2)/9.80665;out.textContent=`Active · ${g.toFixed(2)} g`;const cfg=settingsValueFromForm().motion;if(cfg.enabled&&g>=cfg.impactThresholdG&&Date.now()-state.lastImpact>(cfg.cooldownSeconds||20)*1000){state.lastImpact=Date.now();send({type:'incident_event',id:uid('impact'),createdAt:isoNow(),position:state.latest,details:{peakG:Number(g.toFixed(2))}});}};window.addEventListener('devicemotion',state.motionHandler,{passive:true});out.textContent='Active · waiting for motion data';send({type:'sensor_status',sensor:'motion',state:'active'});}catch(error){out.textContent=`Motion unavailable: ${error.message}`;send({type:'sensor_status',sensor:'motion',state:'error',error:error.message});}}
-function updateSensor(sensor,value){if(sensor==='battery'&&value?.level!==undefined){$('battery-row').classList.remove('hidden');$('vehicle-battery').textContent=`${Math.round(value.level*100)}%${value.charging?' charging':''}`;}}
+function initTracker(){configureHoldButton($('sosButton'),'SOS');configureHoldButton($('okButton'),'OK');$('phoneSettingsButton').addEventListener('click',openSettings);startGps();startBattery();APP.freshnessTimer=setInterval(updateFreshness,1000);}
+function configureHoldButton(button,kind){const cancel=()=>{clearTimeout(APP.holdTimers.get(button));APP.holdTimers.delete(button);button.classList.remove('holding');};button.addEventListener('pointerdown',e=>{e.preventDefault();button.setPointerCapture?.(e.pointerId);cancel();button.classList.add('holding');APP.holdTimers.set(button,setTimeout(()=>{cancel();sendCrewMessage(kind);},400));});['pointerup','pointercancel','pointerleave'].forEach(name=>button.addEventListener(name,cancel));}
+function sendCrewMessage(kind){const id=crypto.randomUUID?crypto.randomUUID():`${Date.now()}-${Math.random()}`;const t=APP.latestPosition||{};const ok=send({type:'crew_message',id,kind,lat:t.lat,lon:t.lon});const button=kind==='SOS'?$('sosButton'):$('okButton');button.classList.add('sent');setTimeout(()=>button.classList.remove('sent'),450);if(!ok){const panel=$('trackerMessage');panel.className='tracker-message alarm';panel.innerHTML='<strong>NOT SENT</strong><span>No server connection. The page will reconnect.</span>';}}
+function startGps(){if(!navigator.geolocation){$('phoneGps').textContent='UNAVAILABLE';$('phoneDiagnostic').textContent='This browser does not expose geolocation.';return;}APP.watchId=navigator.geolocation.watchPosition(position=>{const c=position.coords;APP.latestPosition={lat:c.latitude,lon:c.longitude,accuracy:c.accuracy,speed:c.speed,heading:c.heading};$('phoneGps').textContent=`${Math.round(c.accuracy||0)} m`;sendTelemetry();checkServiceTransition();},error=>{$('phoneGps').textContent='ERROR';$('phoneDiagnostic').textContent=`GPS: ${error.message}. Allow precise location and keep location services on.`;},{enableHighAccuracy:true,maximumAge:1000,timeout:15000});}
+function sendTelemetry(){if(!APP.latestPosition)return;const now=Date.now();if(now-APP.lastTelemetrySent<900)return;APP.lastTelemetrySent=now;send({type:'telemetry',...APP.latestPosition,battery:APP.battery,noise:APP.noiseLevel,engineActive:APP.engineActive,motion:APP.motionHandler?'monitoring':'off'});}
+async function startBattery(){if(!navigator.getBattery)return;try{const battery=await navigator.getBattery();const update=()=>{APP.battery=Math.round(battery.level*100);};update();battery.addEventListener('levelchange',update);}catch{APP.battery=null;}}
+function checkServiceTransition(){const s=APP.state?.service,p=APP.latestPosition;if(!s||!p)return;const radius=s.diameter/2,dist=metersBetween(p,s),h=Number(APP.localSettings.serviceHysteresis||5);let desired=APP.serviceState;if(APP.serviceState===null)desired=dist<=radius;else if(APP.serviceState&&dist>radius+h)desired=false;else if(!APP.serviceState&&dist<Math.max(0,radius-h))desired=true;if(desired===APP.serviceState){APP.serviceCandidateAt=0;return;}if(!APP.serviceCandidateAt){APP.serviceCandidateAt=Date.now();return;}if(Date.now()-APP.serviceCandidateAt>=Number(APP.localSettings.serviceConfirmSeconds||5)*1000){APP.serviceState=desired;APP.serviceCandidateAt=0;send({type:'service_event',inside:desired,lat:p.lat,lon:p.lon});}}
 
-/* ------------------------------- Audio ---------------------------- */
-function unlockAudio(){const Ctx=window.AudioContext||window.webkitAudioContext;if(!state.audioContext&&Ctx)state.audioContext=new Ctx();state.audioContext?.resume?.();state.soundsUnlocked=Boolean(state.audioContext);updateSoundState();}
-function enableSounds(){unlockAudio();if(state.settings)state.settings.sounds.enabled=true;updateSoundState();playSound('notification');}
-function tone(ctx,freq,start,duration,volume,type='sine'){const o=ctx.createOscillator(),g=ctx.createGain();o.type=type;o.frequency.setValueAtTime(freq,start);g.gain.setValueAtTime(.0001,start);g.gain.exponentialRampToValueAtTime(Math.max(.0002,volume),start+.012);g.gain.exponentialRampToValueAtTime(.0001,start+duration);o.connect(g).connect(ctx.destination);o.start(start);o.stop(start+duration+.02);}
-function playSound(kind,override=null,force=false){
-  const s=override||state.settings?.sounds||defaults.sounds;if(!s.enabled&&!force)return;if(kind==='notification'&&!s.notificationEnabled&&!force)return;if(kind==='alarm'&&!s.alarmEnabled&&!force)return;unlockAudio();const ctx=state.audioContext;if(!ctx)return;const now=ctx.currentTime+.01;
-  if(kind==='notification'){const v=clamp(s.notificationVolume,0,1)*.16;switch(s.notificationStyle){case'ping':tone(ctx,880,now,.18,v,'sine');break;case'soft':tone(ctx,523,now,.16,v*.7,'sine');tone(ctx,659,now+.10,.22,v*.65,'sine');break;default:tone(ctx,660,now,.16,v,'sine');tone(ctx,880,now+.13,.24,v,'sine');}}
-  else{const v=clamp(s.alarmVolume,0,1)*.18;switch(s.alarmStyle){case'pulse':for(let i=0;i<4;i++)tone(ctx,760,now+i*.18,.12,v,'square');break;case'bell':tone(ctx,988,now,.42,v,'sine');tone(ctx,494,now,.55,v*.75,'sine');break;default:tone(ctx,620,now,.35,v,'sawtooth');tone(ctx,930,now+.36,.35,v,'sawtooth');}}
-}
-function playConfirmation(){playSound('notification',{...defaults.sounds,enabled:true,notificationEnabled:true,notificationStyle:'soft',notificationVolume:.5},true);}
-function updateSoundState(){if(state.role!=='viewer'||!$('sound-state'))return;const s=state.settings?.sounds||defaults.sounds;const enabled=s.enabled&&s.alarmEnabled&&state.soundsUnlocked;$('sound-state').textContent=enabled?'Sound ready':'Sound disabled';$('sound-state').className=`pill ${enabled?'online':'warning'}`;$('enable-sound').textContent=enabled?'Sound enabled':'Enable sound';}
-function updateAlarmLoop(){if(state.role!=='viewer')return;const active=[...state.messages.values()].some((m)=>!m.acknowledgedAt&&!m.resolvedAt&&['sos','incident'].includes(m.messageType));if(active&&!state.alarmTimer){playSound('alarm');state.alarmTimer=setInterval(()=>playSound('alarm'),1800);}else if(!active&&state.alarmTimer){clearInterval(state.alarmTimer);state.alarmTimer=null;}}
+function restartSensorsForSettings(){if(APP.role!=='tracker')return;if(APP.localSettings.microphoneEnabled&&!APP.micStream)startMicrophone();if(!APP.localSettings.microphoneEnabled&&APP.micStream)stopMicrophone();if(APP.localSettings.motionEnabled&&!APP.motionHandler)startMotion();if(!APP.localSettings.motionEnabled&&APP.motionHandler)stopMotion();}
+async function startMicrophone(){if(!window.isSecureContext){sensorError('Microphone requires HTTPS.');return;}if(!navigator.mediaDevices?.getUserMedia){sensorError('Microphone API is unavailable in this browser.');return;}try{APP.micStream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false}});APP.micContext=new (window.AudioContext||window.webkitAudioContext)();const source=APP.micContext.createMediaStreamSource(APP.micStream);APP.micAnalyser=APP.micContext.createAnalyser();APP.micAnalyser.fftSize=1024;source.connect(APP.micAnalyser);const samples=new Uint8Array(APP.micAnalyser.fftSize);APP.micTimer=setInterval(()=>{APP.micAnalyser.getByteTimeDomainData(samples);let sum=0;for(const v of samples){const x=(v-128)/128;sum+=x*x;}const rms=Math.sqrt(sum/samples.length);APP.noiseLevel=Math.min(100,Math.round(rms*420));if(APP.noiseLevel>=Number(APP.localSettings.noiseThreshold)){if(!APP.noiseAboveSince)APP.noiseAboveSince=Date.now();APP.engineActive=Date.now()-APP.noiseAboveSince>=Number(APP.localSettings.noiseSeconds)*1000;}else{APP.noiseAboveSince=0;APP.engineActive=false;}$('phoneMic').textContent=`${APP.engineActive?'ENGINE ACTIVE':'ACTIVE'} ${APP.noiseLevel}`;},250);$('phoneMic').textContent='ACTIVE';sensorDiagnostic('Microphone active. Level is relative and must be tuned in the installed phone position.');}catch(error){APP.localSettings.microphoneEnabled=false;saveLocalSettings();sensorError(`Microphone blocked: ${error.name||'Error'} - ${error.message||'permission or company policy'}`);}}
+function stopMicrophone(){clearInterval(APP.micTimer);APP.micTimer=null;APP.micStream?.getTracks().forEach(t=>t.stop());APP.micStream=null;APP.micContext?.close();APP.micContext=null;APP.noiseLevel=null;APP.noiseAboveSince=0;APP.engineActive=false;$('phoneMic').textContent='OFF';}
+async function startMotion(){try{if(typeof DeviceMotionEvent==='undefined'){sensorError('Motion sensor API is unavailable.');return;}if(typeof DeviceMotionEvent.requestPermission==='function'){const permission=await DeviceMotionEvent.requestPermission();if(permission!=='granted')throw new Error('motion permission denied');}APP.motionHandler=event=>{const a=event.accelerationIncludingGravity||event.acceleration;if(!a)return;const magnitude=Math.sqrt((a.x||0)**2+(a.y||0)**2+(a.z||0)**2)/9.80665;const delta=Math.abs(magnitude-1);$('phoneMotion').textContent=`${delta.toFixed(1)} g`;const now=Date.now();if(delta>=Number(APP.localSettings.impactThreshold)&&now-APP.motionLastIncident>=Number(APP.localSettings.impactFilterMs)){APP.motionLastIncident=now;const p=APP.latestPosition||{};send({type:'incident',kind:'INCIDENT',lat:p.lat,lon:p.lon,impactG:delta});}};window.addEventListener('devicemotion',APP.motionHandler);$('phoneMotion').textContent='MONITORING';}catch(error){APP.localSettings.motionEnabled=false;saveLocalSettings();sensorError(`Motion monitoring blocked: ${error.message}`);}}
+function stopMotion(){if(APP.motionHandler)window.removeEventListener('devicemotion',APP.motionHandler);APP.motionHandler=null;$('phoneMotion').textContent='OFF';}
+function sensorError(message){$('phoneDiagnostic').textContent=message;sensorDiagnostic(message);}
+function sensorDiagnostic(message){$('sensorDiagnostic').textContent=message;}
 
-/* ------------------------------- Export --------------------------- */
-function download(name,text,type){const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([text],{type}));a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000);}
-function exportCsv(){const rows=['timestamp,latitude,longitude,speed_kph,heading,accuracy_m',...state.route.map((p)=>[p.timestamp,p.lat,p.lng,p.speedKph??'',p.heading??'',p.accuracy??''].join(','))];download('vehicle-route.csv',rows.join('\n'),'text/csv');}
-function exportGpx(){const pts=state.route.map((p)=>`<trkpt lat="${p.lat}" lon="${p.lng}"><time>${esc(p.timestamp)}</time><speed>${((p.speedKph||0)/3.6).toFixed(3)}</speed></trkpt>`).join('');download('vehicle-route.gpx',`<?xml version="1.0"?><gpx version="1.1" creator="TGR-WRT Vehicle Status"><trk><name>Vehicle route</name><trkseg>${pts}</trkseg></trk></gpx>`,'application/gpx+xml');}
+function configureCommonActions(){buildVehiclePresets();$('settingsDialog').addEventListener('close',()=>{});$('saveSettings').addEventListener('click',event=>{event.preventDefault();saveSettingsFromDialog();$('settingsDialog').close();});$('testNotification').addEventListener('click',()=>playSound($('notificationSound').value,'notification',true));$('testAlarm').addEventListener('click',()=>playSound($('alarmSound').value,'alarm',true));$('removeService').addEventListener('click',()=>send({type:'clear_service'}));}
+function buildVehiclePresets(){const box=$('vehiclePresets');box.innerHTML=VEHICLES.map(v=>`<button type="button" class="preset" data-preset="${v.preset}" data-initials="${v.initials}" data-color="${v.color}" style="background:${v.color}">${v.preset==='CUSTOM'?'+':v.initials}</button>`).join('');box.querySelectorAll('.preset').forEach(button=>button.addEventListener('click',()=>{box.querySelectorAll('.preset').forEach(b=>b.classList.remove('selected'));button.classList.add('selected');box.dataset.preset=button.dataset.preset;box.dataset.initials=button.dataset.initials;box.dataset.color=button.dataset.color;}));}
+function openSettings(){const s={...DEFAULTS,...APP.localSettings,...(APP.state?.settings||{})};['serviceDiameter','noiseThreshold','noiseSeconds','impactThreshold'].forEach(id=>$(id).value=s[id]);$('serviceConfirm').value=s.serviceConfirmSeconds;$('impactFilter').value=s.impactFilterMs;$('notificationSound').value=s.notificationSound;$('alarmSound').value=s.alarmSound;$('microphoneEnabled').checked=!!s.microphoneEnabled;$('motionEnabled').checked=!!s.motionEnabled;$('viewerOnlySettings').classList.toggle('hidden',APP.role!=='viewer');const v=APP.state?.vehicle||VEHICLES[0],box=$('vehiclePresets');box.dataset.preset=v.preset;box.dataset.initials=v.initials;box.dataset.color=v.color;box.querySelectorAll('.preset').forEach(b=>b.classList.toggle('selected',b.dataset.preset===v.preset));$('customInitials').value=v.preset==='CUSTOM'?v.initials:'CAR';sensorDiagnostic(`HTTPS: ${window.isSecureContext?'yes':'no'} · Microphone API: ${navigator.mediaDevices?.getUserMedia?'available':'unavailable'} · Motion API: ${typeof DeviceMotionEvent!=='undefined'?'available':'unavailable'}`);$('settingsDialog').showModal();}
+function saveSettingsFromDialog(){APP.localSettings={...APP.localSettings,serviceDiameter:Number($('serviceDiameter').value),serviceConfirmSeconds:Number($('serviceConfirm').value),noiseThreshold:Number($('noiseThreshold').value),noiseSeconds:Number($('noiseSeconds').value),impactThreshold:Number($('impactThreshold').value),impactFilterMs:Number($('impactFilter').value),notificationSound:$('notificationSound').value,alarmSound:$('alarmSound').value,microphoneEnabled:$('microphoneEnabled').checked,motionEnabled:$('motionEnabled').checked};saveLocalSettings();send({type:'settings',settings:APP.localSettings});if(APP.role==='viewer'){const box=$('vehiclePresets'),custom=box.dataset.preset==='CUSTOM',initials=custom?($('customInitials').value.replace(/[^a-z0-9]/gi,'').slice(0,3).toUpperCase()||'CAR'):box.dataset.initials;send({type:'vehicle',vehicle:{preset:box.dataset.preset,initials,color:box.dataset.color}});$('soundToggle').textContent=APP.localSettings.soundEnabled?'SOUND ON':'SOUND OFF';}else restartSensorsForSettings();}
 
-bindSettings();
-window.addEventListener('beforeunload',stopMicrophone);
-window.addEventListener('online',()=>state.ws?.readyState!==WebSocket.OPEN&&connect());
-start();
+function playSound(name,kind='notification',force=false){if(!force&&(!APP.localSettings.soundEnabled||APP.muted))return;try{const Ctx=window.AudioContext||window.webkitAudioContext,ctx=new Ctx(),now=ctx.currentTime;const tone=(start,duration,freq,gain=.13)=>{const osc=ctx.createOscillator(),amp=ctx.createGain();osc.connect(amp);amp.connect(ctx.destination);osc.frequency.setValueAtTime(freq,start);amp.gain.setValueAtTime(0,start);amp.gain.linearRampToValueAtTime(gain,start+.015);amp.gain.exponentialRampToValueAtTime(.001,start+duration);osc.start(start);osc.stop(start+duration);};if(name==='double'){tone(now,.13,660);tone(now+.17,.14,880);}else if(name==='soft'){tone(now,.28,520,.09);tone(now+.13,.3,720,.07);}else if(name==='single'){tone(now,.25,740);}else if(name==='siren'){for(let i=0;i<6;i++)tone(now+i*.22,.2,i%2?520:880,.16);}else if(name==='beacon'){for(let i=0;i<5;i++)tone(now+i*.32,.16,760,.17);}else{for(let i=0;i<7;i++)tone(now+i*.18,.13,i%2?920:680,.18);}setTimeout(()=>ctx.close(),kind==='alarm'?2200:800);}catch(error){console.warn('Audio unavailable',error);}}
+
+function download(name,text,type){const blob=new Blob([text],{type}),url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);}
+function exportCsv(){const route=APP.state?.route||[];const lines=['timestamp,latitude,longitude,speed_mps,heading_deg',...route.map(p=>[new Date(p.timestamp).toISOString(),p.lat,p.lon,p.speed??'',p.heading??''].join(','))];download(`vehicle-route-${Date.now()}.csv`,lines.join('\n'),'text/csv');}
+function exportGpx(){const route=APP.state?.route||[];const points=route.map(p=>`<trkpt lat="${p.lat}" lon="${p.lon}"><time>${new Date(p.timestamp).toISOString()}</time></trkpt>`).join('');download(`vehicle-route-${Date.now()}.gpx`,`<?xml version="1.0" encoding="UTF-8"?><gpx version="1.1" creator="TGR-WRT Vehicle Status"><trk><name>Vehicle route</name><trkseg>${points}</trkseg></trk></gpx>`,'application/gpx+xml');}
+
+window.addEventListener('keydown',event=>{if(event.key==='Escape'&&APP.selectingService){APP.selectingService=false;$('serviceHint').classList.add('hidden');}});
+window.addEventListener('load',boot);
