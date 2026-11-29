@@ -10,10 +10,15 @@
   ].map((id) => [id, document.getElementById(id)]));
 
   const map = L.map('map', { zoomControl: true }).setView([62.0, 26.0], 6);
-  L.tileLayer('https://tile.openstreetmap.fr/hot/{z}/{x}/{y}.png', {
+L.tileLayer(
+  'https://api.maptiler.com/maps/streets-v4/{z}/{x}/{y}.png?key=YOUR_MAPTILER_KEY',
+  {
+    tileSize: 512,
+    zoomOffset: -1,
     maxZoom: 19,
-    attribution: '&copy; OpenStreetMap contributors'
-  }).addTo(map);
+    attribution: '&copy; MapTiler &copy; OpenStreetMap contributors'
+  }
+).addTo(map);
   const route = L.polyline([], { color: '#e63946', weight: 4, opacity: 0.9 }).addTo(map);
   let marker = null;
   let accuracyCircle = null;
