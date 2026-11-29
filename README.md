@@ -1,94 +1,77 @@
-# Rally Live Tracker V2
+# TGR-WRT Vehicle Status V3
 
-A browser-only live GPS tracker for a phone in a rally car and a PC live map. The Samsung S24 opens a web page and sends GPS fixes over 4G; the PC opens a second page and follows the route on MapTiler.
+A deployable, browser-only rally vehicle-status prototype. It preserves the working V2 architecture (aiohttp WebSockets, MapTiler/Leaflet, Render, token authentication, reconnecting GPS relay, route synchronization, ZERO/New Session, temporary history and CSV/GPX exports) and adds the agreed V3 crew, service and incident workflow.
 
-## V2 changes
+## Included
 
-- **Automatic WebSocket recovery** on both phone and PC, with exponential backoff.
-- **Browser wake-up recovery** on `visibilitychange`, `pageshow`, focus, and network return.
-- **Heartbeat/watchdog**: application heartbeats every 10 seconds plus WebSocket ping/pong; stale connections are replaced after 30 seconds.
-- **Incremental route synchronization** using session IDs and point sequence numbers. A resumed PC asks only for missed points; it falls back to the available full route if its sequence is too old.
-- **ZERO / New session** archives the current route in memory, clears counters, and continues phone tracking.
-- **Temporary history** of the last 10 sessions by default. Nothing is written to disk or a database.
-- **Connection freshness**: green LIVE at 0–5 seconds, yellow DELAYED at 5–15 seconds, red OFFLINE after 15 seconds.
-- **GPS filtering** for poor accuracy, low-speed stationary drift, and implausible jumps.
-- **GPX and CSV export** for the live or selected history route.
-- **Idempotent phone queue**: up to 2,000 unacknowledged positions are retried without creating duplicates.
+- Map-focused team-PC view and large-button phone view.
+- Existing MapTiler streets-v4 integration and Finland default extent.
+- 48 px Toyota-mark vehicle marker with GPS heading.
+- PC-defined, semi-transparent green **SERVICE** circle (20 m default diameter), confirmation delay, hysteresis and green arrival/departure notifications.
+- Phone connection/GPS traffic-light bar, 0.4-second hold SOS and CREW OK buttons, last-message delivery state and technical telemetry below.
+- Distinct crew SOS (blinking red) and possible incident (solid red) alerts in the top-left without covering the vehicle; permanent incident pin and Locate Vehicle.
+- Server delivery acknowledgement separate from **TEAM ACKNOWLEDGEMENT**.
+- Separate Team Acknowledge, Mute and Resolve actions; unresolved events remain active. An acknowledged SOS leaves the main alert after 60 seconds but stays in the side list until resolved.
+- Message IDs, client retries and server-side deduplication.
+- Optional Battery Status API, microphone activity (relative dBFS) and DeviceMotion acceleration monitoring.
+- Configurable monitoring thresholds, service geometry and synthesized alarm/info sounds in popups.
+- Temporary in-memory events, sessions and route history. Nothing is written to a database.
 
-The phone GPS acquisition remains `watchPosition()` with high accuracy, `maximumAge: 0`, and the existing browser-driven update rate.
+## Brand asset note
 
-## Deploy on Render
+The package includes compact local vector TGR-WRT and Toyota-style marker artwork so deployment has no logo CDN dependency. Before operational/public use, replace those files with the current, approved official brand assets supplied by the rights holder if exact brand-standard artwork is required.
 
-The existing Render service can continue to deploy this repository.
+## Important safety limits
 
-Required environment variables:
+This is an experimental monitoring aid, **not a replacement for official rally safety, emergency, radio or tracking systems**. Browser sensor availability depends on the phone, Edge version and company policy. A locked/backgrounded browser may suspend GPS, microphone, motion, WebSocket or sound. Microphone values are relative dBFS and are not calibrated dBA. DeviceMotion-based incident detection can produce false positives and false negatives.
 
-| Name | Purpose | Recommended value |
-|---|---|---|
-| `TRACKER_TOKEN` | Authenticates phone pages | A long random secret |
-| `VIEWER_TOKEN` | Authenticates PC viewers | A different long random secret |
-| `HISTORY_LIMIT` | Maximum accepted points per session | `5000` |
-| `SESSION_HISTORY_LIMIT` | Number of previous in-memory sessions | `10` |
-| `PORT` | HTTP port; Render normally supplies this | `3000` locally |
+## Render deployment
 
-Optional filter tuning:
+1. Create a new Git repository and copy this whole folder into it.
+2. Commit and push all files.
+3. In Render, create a **Blueprint** from the repository. `render.yaml` defines the web service, health check and generated secrets.
+4. After the first deployment, open the Render service **Environment** page and copy the generated `TRACKER_TOKEN` and `VIEWER_TOKEN` values.
+5. Open the service URL. Use the tracker token on the rally phone and viewer token on the team PC. Use the same room on both.
+6. Rotate any token that has appeared in a screenshot or chat.
 
-| Name | Default | Meaning |
-|---|---:|---|
-| `MAX_ACCURACY_M` | `75` | Reject fixes with worse reported accuracy |
-| `STATIONARY_SPEED_MPS` | `1.5` | Below this speed, tiny movement can be treated as drift |
-| `MAX_PLAUSIBLE_SPEED_MPS` | `120` | Reject large jumps faster than 432 km/h |
+Existing Render service alternative:
 
-`render.yaml` and `Dockerfile` are included. Render redeploys automatically after a push when auto-deploy is enabled.
+- Build command: `pip install -r requirements.txt`
+- Start command: `python app.py`
+- Health check: `/healthz`
+- Required secrets: `TRACKER_TOKEN`, `VIEWER_TOKEN`
+- Optional values: `HISTORY_LIMIT=5000`, `SESSION_HISTORY_LIMIT=10`, `EVENT_LIMIT=500`, `MAX_ACCURACY_M=75`, `STATIONARY_SPEED_MPS=1.5`, `MAX_PLAUSIBLE_SPEED_MPS=120`
 
-## Use
-
-1. Open the Render HTTPS URL on both devices.
-2. On the Samsung S24 choose **Phone tracker**, enter room `rally` and `TRACKER_TOKEN`, then press **Start tracking**.
-3. Allow precise location. Keep Chrome visible, the screen awake, and the phone on reliable power.
-4. On the PC choose **PC live map**, enter the same room and `VIEWER_TOKEN`.
-5. Use **ZERO / New session** to reset the route without touching the phone. The route just ended appears under **History**.
-6. Select a session and use **Export GPX** or **Export CSV** if needed.
-
-## Reliability behavior
-
-- The server stores each room's current route and prior sessions in RAM.
-- Every accepted route point gets a monotonically increasing sequence number within its session.
-- On reconnection or tab wake-up, the viewer sends its current session ID and last sequence number. The server returns only newer points.
-- If the service restarted, the session ID changes and the viewer replaces its old in-browser route with the server's current route.
-- GPS freshness uses the time the server last received a valid GPS update, not merely whether a WebSocket looks open. A stationary point can be filtered from the trail while still keeping LIVE green.
-- Phone positions remain queued until the server acknowledges their client ID. Resending the same client ID is safe.
-
-## In-memory history limitations
-
-History intentionally does **not** survive:
-
-- a Render restart or redeploy;
-- a free-instance sleep/cold start that replaces the process;
-- process crashes.
-
-Each session retains at most `HISTORY_LIMIT` accepted points. When full, oldest points fall out of memory and synchronization reports that the route was truncated.
-
-## Local run and checks
+## Local run
 
 ```bash
-python -m pip install -r requirements.txt
-TRACKER_TOKEN=test-tracker VIEWER_TOKEN=test-viewer python app.py
+python -m venv .venv
+. .venv/bin/activate
+pip install -r requirements.txt
+export TRACKER_TOKEN='replace-with-a-long-random-value'
+export VIEWER_TOKEN='replace-with-another-long-random-value'
+python app.py
 ```
 
-Open `http://localhost:3000`.
+Open `http://localhost:3000`. Browser geolocation/microphone permissions generally work on localhost; production must use HTTPS (Render provides it).
 
-Run validation:
+## Operation
+
+1. On the PC, open **Settings** and configure sounds and monitoring.
+2. Select **Set service**, then click the service centre on the map. The real-world circle diameter defaults to 20 m.
+3. On the phone, keep the page visible. Open its settings and press **Enable microphone and motion sensors** if those features are wanted. Sensor permission requires a crew gesture.
+4. SOS/CREW OK sends after a continuous 0.4-second hold. The phone first shows server delivery, then Team Acknowledgement only after a team operator presses that action.
+5. Acknowledge means “seen”; it does not resolve the event. Mute silences the repeated team alarm. Resolve is the explicit closing action.
+6. Use **ZERO / New session** to move the current route to temporary session history. Export the selected live/history route as CSV or GPX.
+
+## Verification
 
 ```bash
-python -m unittest discover -s tests -v
+python -m py_compile app.py
+python -m unittest -v
+node --check public/launcher.js
 node --check public/tracker.js
 node --check public/viewer.js
 ```
 
-## Security notes
-
-- Use different long tokens for tracker and viewer roles.
-- Treat the URL as sensitive because the current interface carries the token in its query string.
-- The Content Security Policy permits this app, Leaflet from unpkg, and MapTiler tiles only.
-- The MapTiler browser key is intentionally visible to clients. Restrict it to the Render hostname in MapTiler.
+The package contains no database or permanent storage. Render restarts erase all server-side routes, service configuration, events and acknowledgements, as agreed for this prototype.
