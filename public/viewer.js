@@ -11,7 +11,7 @@
 
   const map = L.map('map', { zoomControl: true }).setView([62.0, 26.0], 6);
 L.tileLayer(
-  'https://api.maptiler.com/maps/streets-v4/{z}/{x}/{y}.png?key=YOUR_MAPTILER_KEY',
+  'https://api.maptiler.com/maps/streets-v4/{z}/{x}/{y}.png?key=PdeJFW1phMm1i9IbMmXK',
   {
     tileSize: 512,
     zoomOffset: -1,
