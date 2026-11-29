@@ -12,12 +12,13 @@
   const map = L.map('map', { zoomControl: true }).setView([62.0, 26.0], 6);
 L.tileLayer(
   'https://api.maptiler.com/maps/streets-v4/{z}/{x}/{y}.png?key=PdeJFW1phMm1i9IbMmXK',
-  {
-    tileSize: 512,
-    zoomOffset: -1,
-    maxZoom: 19,
-    attribution: '&copy; MapTiler &copy; OpenStreetMap contributors'
-  }
+{
+  tileSize: 512,
+  zoomOffset: -1,
+  maxZoom: 19,
+  referrerPolicy: 'strict-origin-when-cross-origin',
+  attribution: '&copy; MapTiler &copy; OpenStreetMap contributors'
+}
 ).addTo(map);
   const route = L.polyline([], { color: '#e63946', weight: 4, opacity: 0.9 }).addTo(map);
   let marker = null;
