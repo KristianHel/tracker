@@ -1,0 +1,15 @@
+services:
+  - type: web
+    name: rally-live-tracker
+    runtime: python
+    plan: starter
+    buildCommand: pip install -r requirements.txt
+    startCommand: python app.py
+    healthCheckPath: /healthz
+    envVars:
+      - key: TRACKER_TOKEN
+        generateValue: true
+      - key: VIEWER_TOKEN
+        generateValue: true
+      - key: HISTORY_LIMIT
+        value: 5000
