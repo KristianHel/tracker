@@ -1,4 +1,4 @@
-"""TGR-WRT Vehicle Status V3.
+"""TGR-WRT Vehicle Status V3.1.
 
 In-memory rally vehicle telemetry relay built on aiohttp WebSockets.
 Route history, events, service configuration and acknowledgements are intentionally
@@ -135,6 +135,7 @@ class EventRecord:
     acknowledged_by: str | None = None
     muted_ms: int | None = None
     resolved_ms: int | None = None
+    marker_deleted_ms: int | None = None
 
     def wire(self) -> dict[str, Any]:
         return asdict(self)
@@ -157,6 +158,20 @@ DEFAULT_SERVICE = {
     "hysteresis_m": 5.0,
 }
 
+VEHICLE_PRESETS = {
+    "EE": {"initials": "EE", "color": "#e31937", "text_color": "#ffffff"},
+    "OS": {"initials": "OS", "color": "#00a9e0", "text_color": "#ffffff"},
+    "SP": {"initials": "SP", "color": "#7030a0", "text_color": "#ffffff"},
+    "TK": {"initials": "TK", "color": "#00a651", "text_color": "#ffffff"},
+    "OI": {"initials": "OI", "color": "#f6b800", "text_color": "#111111"},
+    "KR": {"initials": "KR", "color": "#000000", "text_color": "#ffffff"},
+    "CUSTOM": {"initials": "CAR", "color": "#6b7280", "text_color": "#ffffff"},
+}
+
+
+def default_vehicle_identity() -> dict[str, str]:
+    return {"preset": "EE", **VEHICLE_PRESETS["EE"]}
+
 
 @dataclass
 class RoomState:
@@ -172,6 +187,7 @@ class RoomState:
     event_order: deque[str] = field(default_factory=deque)
     monitoring: dict[str, Any] = field(default_factory=lambda: dict(DEFAULT_MONITORING))
     service: dict[str, Any] = field(default_factory=lambda: dict(DEFAULT_SERVICE))
+    vehicle_identity: dict[str, str] = field(default_factory=default_vehicle_identity)
     service_inside: bool | None = None
     service_candidate: bool | None = None
     service_candidate_since_ms: int | None = None
@@ -397,6 +413,7 @@ def room_state_payload(room: RoomState) -> dict[str, Any]:
         "monitoring": room.monitoring,
         "service": room.service,
         "service_inside": room.service_inside,
+        "vehicle_identity": room.vehicle_identity,
     }
 
 
@@ -448,6 +465,25 @@ async def handle_tracker_event(ws: web.WebSocketResponse, room: RoomState, data:
     event = make_event(room, kind, "crew" if kind != "possible_incident" else "automatic", event_id=event_id, detail=data.get("detail"))
     await send_json(ws, {"type": "event_delivery", "event_id": event_id, "delivered": True, "duplicate": False, "server_time_ms": now_ms()})
     await broadcast(room.viewers, {"type": "event_created", "event": event.wire()})
+    if kind in {"crew_sos", "crew_ok"}:
+        asyncio.create_task(clear_answered_status_requests(room, event))
+
+
+async def clear_answered_status_requests(room: RoomState, response: EventRecord) -> None:
+    """Clear outstanding team status requests shortly after a crew response."""
+    await asyncio.sleep(2)
+    updates: list[EventRecord] = []
+    async with room.lock:
+        stamp = now_ms()
+        for event in room.events.values():
+            if event.kind == "status_request" and event.resolved_ms is None and event.created_ms <= response.created_ms:
+                event.resolved_ms = stamp
+                event.detail = f"Answered by {'SOS' if response.kind == 'crew_sos' else 'CREW OK'}"
+                updates.append(event)
+    for event in updates:
+        payload = {"type": "event_updated", "event": event.wire(), "action": "answered"}
+        await broadcast(room.viewers, payload)
+        await broadcast(room.trackers, payload)
 
 
 async def handle_tracker_message(ws: web.WebSocketResponse, room: RoomState, data: dict[str, Any]) -> None:
@@ -546,11 +582,27 @@ def update_service(room: RoomState, data: dict[str, Any]) -> None:
     room.service_candidate_since_ms = None
 
 
+def update_vehicle_identity(room: RoomState, data: dict[str, Any]) -> None:
+    identity = data.get("vehicle_identity")
+    if not isinstance(identity, dict):
+        raise ValueError("vehicle identity required")
+    preset = str(identity.get("preset", "")).upper()
+    if preset not in VEHICLE_PRESETS:
+        raise ValueError("unknown vehicle identity preset")
+    next_identity = {"preset": preset, **VEHICLE_PRESETS[preset]}
+    if preset == "CUSTOM":
+        initials = str(identity.get("initials", "")).strip().upper()
+        if not re.fullmatch(r"[A-Z0-9]{1,4}", initials):
+            raise ValueError("custom initials must be 1-4 letters or numbers")
+        next_identity["initials"] = initials
+    room.vehicle_identity = next_identity
+
+
 async def handle_event_action(ws: web.WebSocketResponse, room: RoomState, data: dict[str, Any]) -> None:
     event_id = safe_id(data.get("event_id"))
     action = data.get("action")
     event = room.events.get(event_id or "")
-    if event is None or action not in {"acknowledge", "mute", "resolve"}:
+    if event is None or action not in {"acknowledge", "mute", "resolve", "delete_marker"}:
         await send_json(ws, {"type": "error", "message": "invalid event action"})
         return
     stamp = now_ms()
@@ -561,6 +613,12 @@ async def handle_event_action(ws: web.WebSocketResponse, room: RoomState, data: 
         event.muted_ms = stamp
     elif action == "resolve" and event.resolved_ms is None:
         event.resolved_ms = stamp
+    elif action == "delete_marker":
+        if event.kind not in {"crew_sos", "possible_incident"}:
+            await send_json(ws, {"type": "error", "message": "this event has no incident marker"})
+            return
+        if event.marker_deleted_ms is None:
+            event.marker_deleted_ms = stamp
     payload = {"type": "event_updated", "event": event.wire(), "action": action}
     await broadcast(room.viewers, payload)
     await broadcast(room.trackers, payload)
@@ -609,6 +667,15 @@ async def handle_viewer_message(ws: web.WebSocketResponse, room: RoomState, data
             await send_json(ws, {"type": "error", "message": str(exc)})
             return
         payload = {"type": "service_updated", "service": room.service, "service_inside": room.service_inside}
+        await broadcast(room.viewers, payload)
+        await broadcast(room.trackers, payload)
+    elif kind == "vehicle_identity_update":
+        try:
+            update_vehicle_identity(room, data)
+        except ValueError as exc:
+            await send_json(ws, {"type": "error", "message": str(exc)})
+            return
+        payload = {"type": "vehicle_identity_updated", "vehicle_identity": room.vehicle_identity}
         await broadcast(room.viewers, payload)
         await broadcast(room.trackers, payload)
     else:
