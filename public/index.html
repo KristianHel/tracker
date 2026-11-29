@@ -2,166 +2,35 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="theme-color" content="#0b0d10">
-  <title>TGR-WRT Vehicle Status</title>
-  <link rel="icon" href="/public/favicon.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="/public/vendor/minimap.css">
-  <link rel="stylesheet" href="/public/app.css">
+  <title>TGR-WRT Vehicle Status V3</title>
+  <link rel="stylesheet" href="/styles.css">
+  <script src="/launcher.js" defer></script>
 </head>
-<body>
-  <div id="login" class="login-shell">
-    <main class="login-card">
-      <img src="/public/toyota-emblem.png" class="brand-emblem" alt="Toyota emblem">
-      <div class="eyebrow">TGR-WRT</div>
-      <h1>Vehicle Status</h1>
-      <p>Live vehicle position, crew messaging and incident monitoring.</p>
-      <label>Mode
-        <select id="loginRole">
-          <option value="viewer">Team monitoring</option>
-          <option value="tracker">Vehicle phone</option>
-        </select>
-      </label>
-      <label>Access token
-        <input id="loginToken" type="password" autocomplete="current-password" placeholder="Enter token">
-      </label>
-      <button id="connectButton" class="primary wide">Connect</button>
-      <p id="loginError" class="form-error" role="alert"></p>
-      <small>Tokens are configured in Render. For local testing: viewer-demo / tracker-demo.</small>
-    </main>
-  </div>
-
-  <div id="app" class="app hidden">
-    <header class="topbar">
-      <div class="brand-lockup">
-        <img src="/public/toyota-emblem.png" alt="Toyota emblem">
-        <div><span>TGR-WRT</span><strong>VEHICLE STATUS</strong></div>
-      </div>
-      <div class="top-actions">
-        <span id="versionBadge" class="version">V3.1.1</span>
-        <button id="settingsButton" class="ghost">Settings</button>
-        <button id="logoutButton" class="ghost">Exit</button>
-      </div>
-    </header>
-
-    <section id="viewer" class="viewer hidden">
-      <div id="map" class="map"></div>
-      <div id="alertStack" class="alert-stack" aria-live="assertive"></div>
-
-      <aside class="side-panel">
-        <div class="status-heading">
-          <div id="mainLight" class="traffic-light offline"></div>
-          <div><span class="label">VEHICLE STATE</span><strong id="vehicleState">OFFLINE</strong></div>
-        </div>
-        <div class="metric-grid">
-          <div><span>Speed</span><strong id="speedValue">—</strong></div>
-          <div><span>Direction</span><strong id="headingValue">—</strong></div>
-          <div><span>GPS freshness</span><strong id="freshnessValue">—</strong></div>
-          <div id="batteryMetric" class="hidden"><span>Phone battery</span><strong id="batteryValue">—</strong></div>
-          <div><span>Noise activity</span><strong id="noiseValue">—</strong></div>
-          <div><span>Accuracy</span><strong id="accuracyValue">—</strong></div>
-        </div>
-
-        <div class="panel-row">
-          <button id="requestStatusButton" class="amber">Request status</button>
-          <button id="locateButton" class="dark">Locate vehicle</button>
-        </div>
-        <div id="statusRequest" class="status-request hidden">TEAM STATUS REQUESTED</div>
-
-        <section class="message-section">
-          <div class="section-title"><span>CREW MESSAGES</span><b id="outstandingCount">0</b></div>
-          <div id="messageList" class="message-list"><p class="empty">No crew messages</p></div>
-        </section>
-
-        <section class="incident-section">
-          <div class="section-title"><span>INCIDENT LOCATIONS</span><b id="incidentCount">0</b></div>
-          <div id="incidentList" class="incident-list"><p class="empty">No incident locations</p></div>
-        </section>
-      </aside>
-
-      <div class="map-controls">
-        <button id="setServiceButton" class="dark">Set service on map</button>
-        <button id="removeServiceButton" class="dark">Remove service</button>
-        <button id="newSessionButton" class="dark">New session</button>
-        <button id="exportCsvButton" class="dark">CSV</button>
-        <button id="exportGpxButton" class="dark">GPX</button>
-        <button id="soundEnableButton" class="dark">Enable sound</button>
-      </div>
-      <div id="serviceHint" class="service-hint hidden">Click the map to place the SERVICE area</div>
+<body class="landing-page">
+  <main class="landing card">
+    <div class="brand brand-large"><img src="/tgr-wrt-wordmark.svg" alt="TGR-WRT"><span>VEHICLE STATUS <b>V3</b></span></div>
+    <h1>Choose a device</h1>
+    <p class="muted">Use the same room on the rally phone and team PC. Tokens are configured as secret environment variables in Render.</p>
+    <section class="launch-grid">
+      <form id="tracker-form" class="launch-card">
+        <p class="eyebrow">RALLY PHONE</p><h2>Vehicle data source</h2>
+        <p>Send GPS and supported phone telemetry. Includes SOS and CREW OK.</p>
+        <label>Room<input name="room" value="rally" required maxlength="64" autocomplete="organization"></label>
+        <label>Tracker token<input name="token" type="password" required autocomplete="current-password"></label>
+        <button class="primary" type="submit">Open vehicle phone</button>
+      </form>
+      <form id="viewer-form" class="launch-card">
+        <p class="eyebrow">TEAM PC</p><h2>Live operations map</h2>
+        <p>View the route, alerts, service area and temporary session history.</p>
+        <label>Room<input name="room" value="rally" required maxlength="64" autocomplete="organization"></label>
+        <label>Viewer token<input name="token" type="password" required autocomplete="current-password"></label>
+        <button class="primary" type="submit">Open live map</button>
+      </form>
     </section>
-
-    <section id="tracker" class="tracker hidden">
-      <div id="phoneConnection" class="phone-connection offline"><span></span><strong>CONNECTING</strong></div>
-      <div class="phone-actions">
-        <button id="sosButton" class="hold-button sos"><span>SOS</span><small>HOLD 0.4 S</small></button>
-        <button id="okButton" class="hold-button ok"><span>CREW OK</span><small>HOLD 0.4 S</small></button>
-      </div>
-      <div id="deliveryBanner" class="delivery-banner">Ready</div>
-      <div id="teamAckBanner" class="team-ack hidden">TEAM ACKNOWLEDGED</div>
-      <div id="phoneStatusRequest" class="phone-request hidden">TEAM REQUESTS STATUS — PRESS CREW OK OR SOS</div>
-
-      <div class="phone-spacer"></div>
-      <section class="phone-data">
-        <div class="phone-title"><span>VEHICLE PHONE</span><button id="phoneSettingsButton" class="ghost">Settings</button></div>
-        <div class="phone-grid">
-          <div><span>GPS</span><strong id="phoneGps">Starting…</strong></div>
-          <div><span>Accuracy</span><strong id="phoneAccuracy">—</strong></div>
-          <div><span>Speed</span><strong id="phoneSpeed">—</strong></div>
-          <div><span>Heading</span><strong id="phoneHeading">—</strong></div>
-          <div id="phoneBatteryRow" class="hidden"><span>Battery</span><strong id="phoneBattery">—</strong></div>
-          <div><span>Microphone</span><strong id="phoneMic">Off</strong></div>
-          <div><span>Impact sensor</span><strong id="phoneMotion">Off</strong></div>
-          <div><span>Last update</span><strong id="phoneLastUpdate">—</strong></div>
-        </div>
-        <div class="phone-tools">
-          <button id="enableMicButton" class="dark">Enable microphone</button>
-          <button id="enableMotionButton" class="dark">Enable motion</button>
-          <button id="wakeLockButton" class="dark">Keep awake</button>
-        </div>
-        <p id="sensorNotice" class="sensor-notice"></p>
-      </section>
-    </section>
-  </div>
-
-  <dialog id="settingsDialog">
-    <form method="dialog" class="settings-card">
-      <header><div><span class="eyebrow">CONFIGURATION</span><h2>Vehicle monitor settings</h2></div><button value="cancel" class="icon-button" aria-label="Close">×</button></header>
-      <div class="settings-grid">
-        <fieldset>
-          <legend>Service & vehicle</legend>
-          <label>Service diameter (m)<input id="serviceDiameter" type="number" min="5" max="500" step="1"></label>
-          <label>Confirm time (s)<input id="serviceConfirm" type="number" min="1" max="120" step="1"></label>
-          <label>Hysteresis (m)<input id="serviceHysteresis" type="number" min="0" max="100" step="1"></label>
-          <label>Vehicle preset<select id="vehiclePreset">
-            <option value="EE" data-color="#e30613">EE — red</option><option value="OS" data-color="#00a9df">OS — cyan</option>
-            <option value="SP" data-color="#6f2da8">SP — purple</option><option value="TK" data-color="#00a651">TK — green</option>
-            <option value="OI" data-color="#f5b700">OI — yellow</option><option value="KR" data-color="#111111">KR — black</option>
-            <option value="CUSTOM" data-color="#6b7280">Custom — grey</option>
-          </select></label>
-          <label id="customInitialsLabel" class="hidden">Custom initials<input id="customInitials" maxlength="3" placeholder="CAR"></label>
-        </fieldset>
-        <fieldset>
-          <legend>Sensors</legend>
-          <label>Noise threshold (%)<input id="noiseThreshold" type="number" min="1" max="100" step="1"></label>
-          <label>Noise duration (s)<input id="noiseDuration" type="number" min="1" max="120" step="1"></label>
-          <label>Impact threshold (g)<input id="impactThreshold" type="number" min="1.2" max="12" step="0.1"></label>
-          <label>Impact cooldown (s)<input id="impactCooldown" type="number" min="3" max="300" step="1"></label>
-          <p class="field-note">Browser microphone values are relative activity, not calibrated dBA.</p>
-        </fieldset>
-        <fieldset>
-          <legend>Sounds</legend>
-          <label>Notification sound<select id="notificationSound"><option value="chime">Chime</option><option value="soft">Soft</option><option value="radio">Radio</option></select></label>
-          <button id="testNotificationButton" type="button" class="dark">Test selected notification</button>
-          <label>Alarm sound<select id="alarmSound"><option value="urgent">Urgent</option><option value="siren">Siren</option><option value="pulse">Pulse</option></select></label>
-          <button id="testAlarmButton" type="button" class="dark">Test selected alarm</button>
-          <label class="check"><input id="soundEnabled" type="checkbox"> Sound enabled</label>
-        </fieldset>
-      </div>
-      <footer><button value="cancel" class="ghost">Cancel</button><button id="saveSettingsButton" value="default" class="primary">Save settings</button></footer>
-    </form>
-  </dialog>
-
-  <script src="/public/vendor/minimap.js"></script>
-  <script src="/public/app.js"></script>
+    <p id="launch-error" class="error" role="alert"></p>
+    <p class="prototype-note">Experimental monitoring aid only — not a replacement for official rally safety or emergency communications.</p>
+  </main>
 </body>
 </html>
