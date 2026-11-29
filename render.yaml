@@ -1,0 +1,15 @@
+services:
+  - type: web
+    name: rally-live-tracker
+    runtime: docker
+    plan: free
+    healthCheckPath: /healthz
+    envVars:
+      - key: TRACKER_TOKEN
+        generateValue: true
+      - key: VIEWER_TOKEN
+        generateValue: true
+      - key: HISTORY_LIMIT
+        value: "5000"
+      - key: SESSION_HISTORY_LIMIT
+        value: "10"
