@@ -1,7 +1,7 @@
 (() => {
   'use strict';
 
-  const params = new URLSearchParams(location.search);
+  const params = new URLSearchParams(location.hash.slice(1));
   const room = params.get('room') || 'rally';
   const token = params.get('token') || '';
   const el = (id) => document.getElementById(id);
