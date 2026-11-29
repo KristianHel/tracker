@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Rally Live Tracker</title>
+  <link rel="stylesheet" href="/styles.css">
+  <script src="/launcher.js" defer></script>
+</head>
+<body>
+  <main class="shell">
+    <header>
+      <h1>Rally Live Tracker</h1>
+      <p>Browser-only live GPS sharing. Choose the role for this device.</p>
+    </header>
+    <div id="launch-error" class="error" role="alert"></div>
+    <section class="role-grid">
+      <div class="panel">
+        <h2>Phone tracker</h2>
+        <p class="notice">Open on the Samsung S24. Chrome must remain visible and the screen must stay on.</p>
+        <label for="tracker-room">Room</label>
+        <input id="tracker-room" type="text" value="rally" maxlength="64" autocomplete="off">
+        <label for="tracker-token">Tracker token</label>
+        <input id="tracker-token" type="password" autocomplete="off">
+        <div class="actions"><button id="open-tracker" class="primary">Open tracker</button></div>
+      </div>
+      <div class="panel">
+        <h2>PC live map</h2>
+        <p class="notice">Open on the PC to see the marker, speed, accuracy, update time and route.</p>
+        <label for="viewer-room">Room</label>
+        <input id="viewer-room" type="text" value="rally" maxlength="64" autocomplete="off">
+        <label for="viewer-token">Viewer token</label>
+        <input id="viewer-token" type="password" autocomplete="off">
+        <div class="actions"><button id="open-viewer" class="primary">Open live map</button></div>
+      </div>
+    </section>
+    <p class="small">Tokens are placed after <code>#</code> in the next page URL, so they are not sent in normal HTTP request logs. Do not share either token publicly.</p>
+  </main>
+</body>
+</html>
