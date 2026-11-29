@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="theme-color" content="#0b1324">
+  <title>Phone tracker · Rally Live Tracker</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body class="phone-page">
+  <main class="phone-shell">
+    <p class="eyebrow">RALLY LIVE TRACKER V2</p>
+    <h1>Phone tracker</h1>
+    <p class="muted">Keep Chrome visible, the screen on, and the phone connected to power.</p>
+
+    <div class="status-line"><span id="gps-dot" class="dot red"></span><span id="gps-status">GPS stopped</span></div>
+    <div class="status-line"><span id="server-dot" class="dot yellow"></span><span id="server-status">Connecting to server…</span></div>
+
+    <div class="button-row phone-actions">
+      <button id="start" class="primary">Start tracking</button>
+      <button id="stop" class="danger" disabled>Stop</button>
+    </div>
+
+    <section class="metric-grid phone-metrics">
+      <article class="metric"><span>Speed</span><strong id="speed">—</strong></article>
+      <article class="metric"><span>GPS accuracy</span><strong id="accuracy">—</strong></article>
+      <article class="metric"><span>Last GPS fix</span><strong id="gps-time">—</strong></article>
+      <article class="metric"><span>Queued / sent</span><strong id="queue">0 / 0</strong></article>
+      <article class="metric"><span>Coordinates</span><strong id="coordinates">—</strong></article>
+      <article class="metric"><span>Wake lock</span><strong id="wake-lock">Not active</strong></article>
+    </section>
+    <p id="phone-note" class="note">Tap Start, allow precise location, and leave this page visible.</p>
+  </main>
+  <script src="/tracker.js" defer></script>
+</body>
+</html>
