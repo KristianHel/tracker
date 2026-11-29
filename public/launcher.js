@@ -1,33 +1,52 @@
 'use strict';
 
 (() => {
-  const error = document.getElementById('launch-error');
 
-  function openRole(role) {
-    const room = document.getElementById(`${role}-room`).value.trim();
-    const token = document.getElementById(`${role}-token`).value;
+  function setupForm(formId, page) {
 
-    if (!/^[A-Za-z0-9_-]{1,64}$/.test(room)) {
-      error.textContent = 'Room must contain only letters, numbers, underscore or hyphen.';
+    const form = document.getElementById(formId);
+
+    if (!form) {
+      console.error('Missing form:', formId);
       return;
     }
 
-    if (!token) {
-      error.textContent = 'Enter the token configured on the server.';
-      return;
-    }
+    form.addEventListener('submit', (event) => {
 
-    error.textContent = '';
+      event.preventDefault();
 
-    const page = role === 'tracker' ? 'track.html' : 'view.html';
+      const values = new FormData(form);
 
-    window.location.href =
-      `/${page}#room=${encodeURIComponent(room)}&token=${encodeURIComponent(token)}`;
+      const room = String(values.get('room') || '').trim();
+      const token = String(values.get('token') || '');
+
+      const error = document.getElementById('launch-error');
+
+      if (!/^[A-Za-z0-9_-]{1,64}$/.test(room)) {
+        error.textContent = 'Invalid room name.';
+        return;
+      }
+
+      if (!token) {
+        error.textContent = 'Please enter your token.';
+        return;
+      }
+
+      error.textContent = '';
+
+      const params = new URLSearchParams({
+        room: room,
+        token: token
+      });
+
+      window.location.href =
+        `${page}#${params.toString()}`;
+
+    });
+
   }
 
-  document.getElementById('open-tracker')
-    .addEventListener('click', () => openRole('tracker'));
+  setupForm('tracker-form', '/track.html');
+  setupForm('viewer-form', '/view.html');
 
-  document.getElementById('open-viewer')
-    .addEventListener('click', () => openRole('viewer'));
 })();
