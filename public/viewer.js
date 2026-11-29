@@ -5,12 +5,14 @@
   const ui = {
     serverDot: $('server-dot'), serverStatus: $('server-status'), trackerDot: $('tracker-dot'), trackerStatus: $('tracker-status'), gpsDot: $('gps-dot'), gpsStatus: $('gps-status'),
     liveState: $('live-state'), speed: $('speed'), coordinates: $('coordinates'), heading: $('heading'), accuracy: $('accuracy'), lastUpdate: $('last-update'), battery: $('battery'), noise: $('noise'), acceleration: $('acceleration'), serviceState: $('service-state'),
-    primaryAlerts: $('primary-alerts'), toasts: $('toast-stack'), activeEvents: $('active-events'), activeCount: $('active-count'), eventLog: $('event-log'),
+    primaryAlerts: $('primary-alerts'), toasts: $('toast-stack'), activeEvents: $('active-events'), activeCount: $('active-count'), outstandingCount: $('outstanding-count'), vehicleIdentityLabel: $('vehicle-identity-label'), eventLog: $('event-log'),
     duration: $('duration'), distance: $('distance'), maxSpeed: $('max-speed'), trailPoints: $('trail-points'), follow: $('follow-car'),
     liveTab: $('live-tab'), historyTab: $('history-tab'), eventsTab: $('events-tab'), livePanel: $('live-panel'), historyPanel: $('history-panel'), eventsPanel: $('events-panel'), sessionList: $('session-list'),
     locate: $('locate-vehicle'), fit: $('fit-route'), setService: $('set-service'), cancelPick: $('cancel-map-pick'), pickNote: $('map-pick-note'), requestStatus: $('request-status'), newSession: $('new-session'), exportGpx: $('export-gpx'), exportCsv: $('export-csv'),
     settingsOpen: $('settings-open'), settings: $('settings-dialog'), settingsForm: $('settings-form'), serviceDiameter: $('service-diameter'), serviceConfirm: $('service-confirm'), serviceHysteresis: $('service-hysteresis'), repositionService: $('reposition-service'), clearService: $('clear-service'),
-    noiseEnabled: $('noise-enabled'), noiseThreshold: $('noise-threshold'), noiseDuration: $('noise-duration'), incidentEnabled: $('incident-enabled'), incidentThreshold: $('incident-threshold'), incidentCooldown: $('incident-cooldown'), alarmPattern: $('alarm-pattern'), infoPattern: $('info-pattern'), soundVolume: $('sound-volume'), testSound: $('test-sound')
+    noiseEnabled: $('noise-enabled'), noiseThreshold: $('noise-threshold'), noiseDuration: $('noise-duration'), incidentEnabled: $('incident-enabled'), incidentThreshold: $('incident-threshold'), incidentCooldown: $('incident-cooldown'),
+    vehiclePreset: $('vehicle-preset'), customInitials: $('custom-initials'), vehiclePreview: $('vehicle-preview'),
+    alarmPattern: $('alarm-pattern'), infoPattern: $('info-pattern'), soundVolume: $('sound-volume'), testAlarm: $('test-alarm'), testInfo: $('test-info')
   };
 
   if (!auth.token) {
@@ -42,7 +44,8 @@
   const state = {
     ws: null, reconnectTimer: null, reconnectAttempt: 0, heartbeatTimer: null, authenticated: false, trackerOnline: false,
     currentSessionId: null, selectedSessionId: null, mode: 'live', sessions: [], currentPoints: new Map(), historyPoints: new Map(), currentSummary: null, selectedSummary: null,
-    latest: null, lastGpsMs: null, events: new Map(), monitoring: {}, service: {}, serviceInside: null, serviceCircle: null, vehicleMarker: null,
+    latest: null, lastGpsMs: null, events: new Map(), monitoring: {}, service: {}, serviceInside: null,
+    vehicleIdentity: {preset:'EE',initials:'EE',color:'#e31937',text_color:'#ffffff'}, serviceCircle: null, vehicleMarker: null,
     mapPickService: false, fittedOnce: false, soundTimer: null, audio: null,
     sound: loadSoundSettings()
   };
@@ -111,6 +114,8 @@
       state.monitoring = data.monitoring || {}; populateSettings();
     } else if (data.type === 'service_updated') {
       state.service = data.service || {}; state.serviceInside = data.service_inside; renderService(); populateSettings();
+    } else if (data.type === 'vehicle_identity_updated') {
+      state.vehicleIdentity = data.vehicle_identity || state.vehicleIdentity; updateVehicle(state.latest); refreshEvents(); populateSettings();
     } else if (data.type === 'error') {
       showToast(data.message || 'Server error', 'danger');
     }
@@ -120,6 +125,7 @@
     state.currentSessionId = data.session?.id || state.currentSessionId; state.currentSummary = data.session || state.currentSummary; state.sessions = data.sessions || [];
     state.trackerOnline = Boolean(data.tracker_online); state.lastGpsMs = data.last_gps_received_ms; state.latest = data.latest || state.latest;
     state.monitoring = data.monitoring || state.monitoring; state.service = data.service || state.service; state.serviceInside = data.service_inside;
+    state.vehicleIdentity = data.vehicle_identity || state.vehicleIdentity;
     (data.events || []).forEach((event) => state.events.set(event.id, event));
     if (state.latest) { updateTelemetry(state.latest); updateVehicle(state.latest); }
     renderService(); refreshSignals(); refreshSessions(); refreshEvents(); populateSettings();
@@ -136,9 +142,16 @@
     if (!Number.isFinite(point?.lat) || !Number.isFinite(point?.lon)) return;
     const heading = Number.isFinite(point.heading) ? point.heading : 0;
     const hasIncident = [...state.events.values()].some((e) => !e.resolved_ms && (e.kind === 'crew_sos' || e.kind === 'possible_incident'));
-    const icon = L.divIcon({className: '', iconSize: [48, 48], iconAnchor: [24, 24], html: `<div class="toyota-vehicle${hasIncident ? ' incident' : ''}"><img src="/toyota-mark.svg" alt=""><i class="heading-arrow" style="transform:rotate(${heading}deg)"></i></div>`});
+    const identity = state.vehicleIdentity || {};
+    const initials = escapeHtml(identity.initials || 'EE');
+    const color = /^#[0-9a-f]{6}$/i.test(identity.color || '') ? identity.color : '#e31937';
+    const textColor = /^#[0-9a-f]{6}$/i.test(identity.text_color || '') ? identity.text_color : '#ffffff';
+    const icon = L.divIcon({className: '', iconSize: [48, 48], iconAnchor: [24, 24], html: `<div class="vehicle-identity-marker${hasIncident ? ' incident' : ''}" style="--vehicle-color:${color};--vehicle-text:${textColor}"><span>${initials}</span><i class="heading-arrow" style="transform:rotate(${heading}deg)"></i></div>`});
     if (!state.vehicleMarker) state.vehicleMarker = L.marker([point.lat, point.lon], {icon, zIndexOffset: 1000}).addTo(map);
     else state.vehicleMarker.setLatLng([point.lat, point.lon]).setIcon(icon);
+    ui.vehicleIdentityLabel.textContent = identity.initials || 'EE';
+    ui.vehicleIdentityLabel.style.backgroundColor = color;
+    ui.vehicleIdentityLabel.style.color = textColor;
   }
   function panVehicleSafely(point) {
     if (!Number.isFinite(point?.lat)) return;
@@ -193,6 +206,8 @@
   }
   function eventTitle(kind) { return ({crew_sos:'CREW SOS',possible_incident:'POSSIBLE INCIDENT',crew_ok:'CREW OK',service_arrival:'ARRIVED AT SERVICE',service_departure:'DEPARTED SERVICE',status_request:'STATUS REQUEST'})[kind] || kind.replaceAll('_',' ').toUpperCase(); }
   function dangerEvent(event) { return event.kind === 'crew_sos' || event.kind === 'possible_incident'; }
+  function crewMessage(event) { return event.kind === 'crew_sos' || event.kind === 'crew_ok'; }
+  function vehicleInitials() { return state.vehicleIdentity?.initials || 'EE'; }
   function primaryEvent(event) {
     if (!dangerEvent(event) || event.resolved_ms) return false;
     if (!event.acknowledged_ms) return true;
@@ -200,24 +215,32 @@
   }
   function refreshEvents() {
     const events = [...state.events.values()].sort((a,b) => b.created_ms - a.created_ms);
-    const active = events.filter((e) => dangerEvent(e) && !e.resolved_ms);
+    const active = events.filter((e) => (dangerEvent(e) && !e.resolved_ms) || (e.kind === 'crew_ok' && !e.acknowledged_ms) || (e.kind === 'status_request' && !e.resolved_ms));
+    const outstanding = events.filter((e) => crewMessage(e) && !e.acknowledged_ms);
     ui.activeCount.textContent = String(active.length); ui.activeEvents.innerHTML = active.length ? active.map((e) => eventCard(e, true)).join('') : '<p class="empty">No active alerts.</p>';
+    ui.outstandingCount.textContent = `${outstanding.length} UNACK`;
+    ui.outstandingCount.classList.toggle('danger', outstanding.some((e) => e.kind === 'crew_sos'));
+    ui.vehicleIdentityLabel.textContent = vehicleInitials();
+    ui.vehicleIdentityLabel.style.backgroundColor = state.vehicleIdentity?.color || '#e31937';
+    ui.vehicleIdentityLabel.style.color = state.vehicleIdentity?.text_color || '#ffffff';
     ui.eventLog.innerHTML = events.length ? events.map((e) => eventCard(e, false)).join('') : '<p class="empty">No events in this temporary session.</p>';
     const primary = events.filter(primaryEvent);
     ui.primaryAlerts.innerHTML = primary.map((e) => primaryCard(e)).join('');
-    renderIncidentMarkers(active);
+    renderIncidentMarkers(events);
     bindEventActions();
     if (!primary.some((e) => !e.muted_ms)) stopAlarm();
   }
   function eventCard(event, active) {
-    const cls = dangerEvent(event) ? 'danger' : 'info'; const status = event.resolved_ms ? 'Resolved' : event.acknowledged_ms ? 'Team acknowledged' : event.delivered_ms ? 'Delivered' : 'Open';
-    const showActions = active || (event.kind === 'crew_ok' && !event.acknowledged_ms);
-    const buttons = showActions ? `<div class="event-actions">${event.acknowledged_ms ? '' : `<button data-action="acknowledge" data-event="${escapeHtml(event.id)}">Team acknowledge</button>`}${active ? `<button data-locate="${escapeHtml(event.id)}">Locate</button>${event.muted_ms ? '' : `<button data-action="mute" data-event="${escapeHtml(event.id)}">Mute</button>`}<button data-action="resolve" data-event="${escapeHtml(event.id)}">Resolve</button>` : ''}</div>` : '';
-    return `<article class="event-item ${cls}"><header><strong>${eventTitle(event.kind)}</strong><time>${new Date(event.created_ms).toLocaleTimeString()}</time></header><p>${status}${event.detail ? ` · ${escapeHtml(event.detail)}` : ''}</p>${buttons}</article>`;
+    const cls = dangerEvent(event) ? 'danger' : event.kind === 'status_request' ? 'request' : 'info';
+    const status = event.kind === 'status_request' && !event.resolved_ms ? 'Waiting for crew response' : event.resolved_ms ? 'Resolved' : event.acknowledged_ms ? `Team acknowledged ${new Date(event.acknowledged_ms).toLocaleTimeString()}` : event.delivered_ms ? 'Delivered · awaiting Team Acknowledgement' : 'Open';
+    const showActions = dangerEvent(event) ? !event.resolved_ms : event.kind === 'crew_ok' && !event.acknowledged_ms;
+    const buttons = showActions ? `<div class="event-actions">${event.acknowledged_ms ? '' : `<button data-action="acknowledge" data-event="${escapeHtml(event.id)}">Team acknowledge</button>`}${dangerEvent(event) ? `<button data-locate="${escapeHtml(event.id)}">Locate</button>${event.muted_ms ? '' : `<button data-action="mute" data-event="${escapeHtml(event.id)}">Mute</button>`}<button data-action="resolve" data-event="${escapeHtml(event.id)}">Resolve</button>` : ''}</div>` : '';
+    const identity = crewMessage(event) ? `${escapeHtml(vehicleInitials())} · ` : '';
+    return `<article class="event-item ${cls}"><header><strong>${identity}${eventTitle(event.kind)}</strong><time>${new Date(event.created_ms).toLocaleTimeString()}</time></header><p>${status}${event.detail ? ` · ${escapeHtml(event.detail)}` : ''}</p>${buttons}</article>`;
   }
   function primaryCard(event) {
     const blinking = event.kind === 'crew_sos' && !event.acknowledged_ms;
-    return `<article class="primary-alert${blinking ? ' blinking' : ''}"><header><h2>${eventTitle(event.kind)}</h2><time>${new Date(event.created_ms).toLocaleTimeString()}</time></header><p>${event.acknowledged_ms ? 'TEAM ACKNOWLEDGED · incident remains open' : 'Awaiting Team Acknowledgement'}</p><div class="event-actions">${event.acknowledged_ms ? '' : `<button data-action="acknowledge" data-event="${escapeHtml(event.id)}">TEAM ACKNOWLEDGE</button>`}<button data-locate="${escapeHtml(event.id)}">LOCATE VEHICLE</button>${event.muted_ms ? '' : `<button data-action="mute" data-event="${escapeHtml(event.id)}">MUTE</button>`}</div></article>`;
+    return `<article class="primary-alert${blinking ? ' blinking' : ''}"><header><h2>${escapeHtml(vehicleInitials())} · ${eventTitle(event.kind)}</h2><time>${new Date(event.created_ms).toLocaleTimeString()}</time></header><p>${event.acknowledged_ms ? 'TEAM ACKNOWLEDGED · incident remains open' : 'Awaiting Team Acknowledgement'}</p><div class="event-actions">${event.acknowledged_ms ? '' : `<button data-action="acknowledge" data-event="${escapeHtml(event.id)}">TEAM ACKNOWLEDGE</button>`}<button data-locate="${escapeHtml(event.id)}">LOCATE VEHICLE</button>${event.muted_ms ? '' : `<button data-action="mute" data-event="${escapeHtml(event.id)}">MUTE</button>`}</div></article>`;
   }
   function bindEventActions() {
     document.querySelectorAll('[data-action]').forEach((button) => button.addEventListener('click', () => send({type:'event_action', event_id:button.dataset.event, action:button.dataset.action})));
@@ -229,16 +252,25 @@
   }
   function renderIncidentMarkers(events) {
     incidentLayer.clearLayers();
-    events.filter((e) => Number.isFinite(e.lat) && Number.isFinite(e.lon)).forEach((event) => {
+    events.filter((e) => dangerEvent(e) && !e.marker_deleted_ms && Number.isFinite(e.lat) && Number.isFinite(e.lon)).forEach((event) => {
       const icon = L.divIcon({className:'', iconSize:[22,22], iconAnchor:[11,22], html:`<div class="incident-pin${event.kind === 'crew_sos' ? ' sos' : ''}"></div>`});
-      L.marker([event.lat,event.lon],{icon,zIndexOffset:900}).bindTooltip(eventTitle(event.kind)).addTo(incidentLayer);
+      const popup = document.createElement('div'); popup.className = 'incident-popup';
+      const heading = document.createElement('strong'); heading.textContent = `${vehicleInitials()} · ${eventTitle(event.kind)}`;
+      const detail = document.createElement('p');
+      detail.textContent = `${new Date(event.created_ms).toLocaleString()} · ${event.lat.toFixed(6)}, ${event.lon.toFixed(6)} · ${event.acknowledged_ms ? 'Team acknowledged' : 'Not acknowledged'}`;
+      const button = document.createElement('button'); button.type = 'button'; button.textContent = 'DELETE MARKER';
+      button.addEventListener('click', () => {
+        if (confirm('Delete only this incident marker? The event and any active alarm will remain.')) send({type:'event_action',event_id:event.id,action:'delete_marker'});
+      });
+      popup.append(heading, detail, button);
+      L.marker([event.lat,event.lon],{icon,zIndexOffset:900}).bindTooltip(eventTitle(event.kind)).bindPopup(popup).addTo(incidentLayer);
     });
   }
   function escapeHtml(value) { return String(value).replace(/[&<>'"]/g, (char) => ({'&':'&amp;','<':'&lt;','>':'&gt;',"'":'&#39;','"':'&quot;'}[char])); }
-  function showToast(text) { const toast = document.createElement('div'); toast.className = 'toast'; toast.textContent = text; ui.toasts.append(toast); setTimeout(() => toast.remove(), 10000); }
+  function showToast(text, style = '') { const toast = document.createElement('div'); toast.className = `toast${style ? ` ${style}` : ''}`; toast.textContent = text; ui.toasts.append(toast); setTimeout(() => toast.remove(), 10000); }
   function showEventToast(event) {
     const toast = document.createElement('div'); toast.className = 'toast';
-    const label = document.createElement('strong'); label.textContent = 'CREW OK';
+    const label = document.createElement('strong'); label.textContent = `${vehicleInitials()} · CREW OK · ${new Date(event.created_ms).toLocaleTimeString()}`;
     const button = document.createElement('button'); button.type = 'button'; button.textContent = 'TEAM ACKNOWLEDGE'; button.style.marginLeft = '.7rem';
     button.addEventListener('click', () => { send({type:'event_action',event_id:event.id,action:'acknowledge'}); toast.remove(); });
     toast.append(label, button); ui.toasts.append(toast); setTimeout(() => toast.remove(), 10000);
@@ -250,20 +282,30 @@
     oscillator.frequency.value = frequency; gain.gain.setValueAtTime(0.0001, context.currentTime + offset); gain.gain.exponentialRampToValueAtTime(Math.max(.001, volume * .16), context.currentTime + offset + .015); gain.gain.exponentialRampToValueAtTime(.0001, context.currentTime + offset + duration);
     oscillator.connect(gain).connect(context.destination); oscillator.start(context.currentTime + offset); oscillator.stop(context.currentTime + offset + duration + .02);
   }
-  function alarmPulse() {
-    if (state.sound.alarm === 'off') return;
-    if (state.sound.alarm === 'siren') { tone(620,.34,0); tone(920,.34,.35); }
-    else { tone(880,.16,0); tone(880,.16,.23); tone(660,.24,.48); }
+  function alarmPulse(pattern = state.sound.alarm, volume = state.sound.volume) {
+    if (pattern === 'off') return;
+    if (pattern === 'siren') { tone(620,.34,0,volume); tone(920,.34,.35,volume); }
+    else { tone(880,.16,0,volume); tone(880,.16,.23,volume); tone(660,.24,.48,volume); }
   }
   function playAlarm() { alarmPulse(); clearInterval(state.soundTimer); if (state.sound.alarm !== 'off') state.soundTimer = setInterval(alarmPulse, 1800); }
   function stopAlarm() { clearInterval(state.soundTimer); state.soundTimer = null; }
-  function playInfo() { if (state.sound.info === 'off') return; if (state.sound.info === 'beep') tone(760,.18); else { tone(660,.14); tone(920,.22,.16); } }
+  function playInfo(pattern = state.sound.info, volume = state.sound.volume) { if (pattern === 'off') return; if (pattern === 'beep') tone(760,.18,0,volume); else { tone(660,.14,0,volume); tone(920,.22,.16,volume); } }
+  function previewAlarm() {
+    const pattern = ui.alarmPattern.value; const volume = Number(ui.soundVolume.value);
+    if (pattern === 'off' || volume <= 0) { showToast('Alarm sound is off'); return; }
+    alarmPulse(pattern, volume);
+  }
+  function previewInfo() {
+    const pattern = ui.infoPattern.value; const volume = Number(ui.soundVolume.value);
+    if (pattern === 'off' || volume <= 0) { showToast('Information sound is off'); return; }
+    playInfo(pattern, volume);
+  }
 
   function renderService() {
     if (state.serviceCircle) { map.removeLayer(state.serviceCircle); state.serviceCircle = null; }
     if (Number.isFinite(state.service?.lat) && Number.isFinite(state.service?.lon)) {
       state.serviceCircle = L.circle([state.service.lat,state.service.lon], {radius:(state.service.diameter_m || 20)/2,color:'#159b55',weight:2,fillColor:'#37d47f',fillOpacity:.2}).addTo(map);
-      state.serviceCircle.bindTooltip('SERVICE',{permanent:true,direction:'center',className:'service-label'});
+      state.serviceCircle.bindTooltip('SERVICE',{permanent:true,direction:'top',offset:[0,-6],className:'service-label'});
       ui.serviceState.textContent = state.serviceInside == null ? 'Defined' : state.serviceInside ? 'IN SERVICE' : 'Outside service';
     } else ui.serviceState.textContent = 'Not defined';
   }
@@ -280,10 +322,33 @@
     if (s.diameter_m != null) ui.serviceDiameter.value = s.diameter_m; if (s.confirm_seconds != null) ui.serviceConfirm.value = s.confirm_seconds; if (s.hysteresis_m != null) ui.serviceHysteresis.value = s.hysteresis_m;
     ui.noiseEnabled.checked = Boolean(m.noise_enabled); if (m.noise_threshold_dbfs != null) ui.noiseThreshold.value = m.noise_threshold_dbfs; if (m.noise_duration_ms != null) ui.noiseDuration.value = m.noise_duration_ms;
     ui.incidentEnabled.checked = m.incident_enabled !== false; if (m.incident_threshold_g != null) ui.incidentThreshold.value = m.incident_threshold_g; if (m.incident_cooldown_ms != null) ui.incidentCooldown.value = m.incident_cooldown_ms / 1000;
+    ui.vehiclePreset.value = state.vehicleIdentity?.preset || 'EE';
+    if (state.vehicleIdentity?.preset === 'CUSTOM') ui.customInitials.value = state.vehicleIdentity.initials || '';
+    refreshVehiclePreview();
     ui.alarmPattern.value = state.sound.alarm; ui.infoPattern.value = state.sound.info; ui.soundVolume.value = state.sound.volume;
+  }
+  const vehiclePresets = {
+    EE:{initials:'EE',color:'#e31937',text:'#ffffff'}, OS:{initials:'OS',color:'#00a9e0',text:'#ffffff'},
+    SP:{initials:'SP',color:'#7030a0',text:'#ffffff'}, TK:{initials:'TK',color:'#00a651',text:'#ffffff'},
+    OI:{initials:'OI',color:'#f6b800',text:'#111111'}, KR:{initials:'KR',color:'#000000',text:'#ffffff'},
+    CUSTOM:{initials:'CAR',color:'#6b7280',text:'#ffffff'}
+  };
+  function selectedVehicleIdentity() {
+    const preset = ui.vehiclePreset.value;
+    const base = vehiclePresets[preset] || vehiclePresets.EE;
+    const initials = preset === 'CUSTOM' ? (ui.customInitials.value.trim().toUpperCase().replace(/[^A-Z0-9]/g,'').slice(0,4) || 'CAR') : base.initials;
+    return {preset,initials,color:base.color,text_color:base.text};
+  }
+  function refreshVehiclePreview() {
+    const identity = selectedVehicleIdentity();
+    ui.customInitials.disabled = identity.preset !== 'CUSTOM';
+    ui.vehiclePreview.textContent = identity.initials;
+    ui.vehiclePreview.style.backgroundColor = identity.color;
+    ui.vehiclePreview.style.color = identity.text_color;
   }
   function saveSettings() {
     state.sound = {alarm:ui.alarmPattern.value,info:ui.infoPattern.value,volume:Number(ui.soundVolume.value)}; saveSoundSettings();
+    send({type:'vehicle_identity_update',vehicle_identity:selectedVehicleIdentity()});
     send({type:'monitoring_update',monitoring:{noise_enabled:ui.noiseEnabled.checked,noise_threshold_dbfs:Number(ui.noiseThreshold.value),noise_duration_ms:Number(ui.noiseDuration.value),incident_enabled:ui.incidentEnabled.checked,incident_threshold_g:Number(ui.incidentThreshold.value),incident_cooldown_ms:Number(ui.incidentCooldown.value)*1000}});
     if (Number.isFinite(state.service?.lat)) send({type:'service_update',service:{lat:state.service.lat,lon:state.service.lon,diameter_m:Number(ui.serviceDiameter.value),confirm_seconds:Number(ui.serviceConfirm.value),hysteresis_m:Number(ui.serviceHysteresis.value)}});
   }
@@ -310,19 +375,21 @@
       content = [header,...rows].join('\n'); type = 'text/csv'; extension = 'csv';
     } else {
       const segments = points.map((p) => `<trkpt lat="${p.lat}" lon="${p.lon}">${p.altitude == null ? '' : `<ele>${p.altitude}</ele>`}<time>${new Date(p.gps_time_ms).toISOString()}</time></trkpt>`).join('');
-      content = `<?xml version="1.0" encoding="UTF-8"?><gpx version="1.1" creator="TGR-WRT Vehicle Status V3" xmlns="http://www.topografix.com/GPX/1/1"><trk><name>${escapeHtml(auth.room)}</name><trkseg>${segments}</trkseg></trk></gpx>`; type = 'application/gpx+xml'; extension = 'gpx';
+      content = `<?xml version="1.0" encoding="UTF-8"?><gpx version="1.1" creator="TGR-WRT Vehicle Status V3.1" xmlns="http://www.topografix.com/GPX/1/1"><trk><name>${escapeHtml(auth.room)}</name><trkseg>${segments}</trkseg></trk></gpx>`; type = 'application/gpx+xml'; extension = 'gpx';
     }
     const link = document.createElement('a'); link.href = URL.createObjectURL(new Blob([content],{type})); link.download = `tgr-wrt-${auth.room}-${Date.now()}.${extension}`; link.click(); setTimeout(() => URL.revokeObjectURL(link.href),1000);
   }
 
   ui.locate.addEventListener('click', locateVehicle); ui.fit.addEventListener('click', () => fitPoints(sortedPoints(activePointMap()))); ui.setService.addEventListener('click', beginServicePick); ui.cancelPick.addEventListener('click', cancelServicePick); ui.repositionService.addEventListener('click', beginServicePick);
   ui.clearService.addEventListener('click', () => { send({type:'service_update',service:{clear:true}}); ui.settings.close(); });
-  ui.requestStatus.addEventListener('click', () => { send({type:'request_status'}); showToast('Crew status requested'); });
+  ui.requestStatus.addEventListener('click', () => send({type:'request_status'}));
   ui.newSession.addEventListener('click', () => { if (confirm('ZERO the live route and start a new temporary session?')) send({type:'new_session'}); });
   ui.liveTab.addEventListener('click', () => selectTab('live')); ui.historyTab.addEventListener('click', () => selectTab('history')); ui.eventsTab.addEventListener('click', () => selectTab('events'));
   ui.exportCsv.addEventListener('click', () => exportData('csv')); ui.exportGpx.addEventListener('click', () => exportData('gpx'));
   ui.settingsOpen.addEventListener('click', () => { populateSettings(); ui.settings.showModal(); });
-  ui.settingsForm.addEventListener('submit', saveSettings); ui.testSound.addEventListener('click', playInfo);
+  ui.settingsForm.addEventListener('submit', saveSettings);
+  ui.vehiclePreset.addEventListener('change', refreshVehiclePreview); ui.customInitials.addEventListener('input', refreshVehiclePreview);
+  ui.testAlarm.addEventListener('click', previewAlarm); ui.testInfo.addEventListener('click', previewInfo);
   setInterval(() => { refreshSignals(); refreshSessionUi(); refreshEvents(); },1000);
   window.addEventListener('resize', () => map.invalidateSize());
   populateSettings(); connect();

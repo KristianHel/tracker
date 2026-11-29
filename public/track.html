@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
   <meta name="theme-color" content="#090b0e">
-  <title>Vehicle phone | TGR-WRT Vehicle Status V3</title>
+  <title>Vehicle phone | TGR-WRT Vehicle Status V3.1</title>
   <link rel="stylesheet" href="/styles.css">
   <script src="/tracker.js" defer></script>
 </head>
@@ -31,18 +31,12 @@
     </section>
 
     <section class="technical-panel">
-      <div class="section-title"><div><span class="eyebrow">VEHICLE PHONE</span><h1>Live data source</h1></div><button id="phone-settings-open" class="icon-button" type="button" aria-label="Open phone settings">⚙</button></div>
+      <div class="section-title"><div><span class="eyebrow">VEHICLE PHONE</span><h1>Live data</h1></div><button id="phone-settings-open" class="icon-button" type="button" aria-label="Open phone settings">⚙</button></div>
       <dl class="telemetry-grid">
         <div><dt>GPS</dt><dd id="gps-state">Starting…</dd></div>
         <div><dt>Last update</dt><dd id="last-update">—</dd></div>
-        <div><dt>Speed</dt><dd id="speed">—</dd></div>
-        <div><dt>Heading</dt><dd id="heading">—</dd></div>
-        <div><dt>Accuracy</dt><dd id="accuracy">—</dd></div>
-        <div><dt>Battery</dt><dd id="battery">Unsupported</dd></div>
-        <div><dt>Microphone activity</dt><dd id="noise">Off</dd></div>
-        <div><dt>Acceleration</dt><dd id="acceleration">Unavailable</dd></div>
       </dl>
-      <p id="tracker-note" class="note">Keep Edge open and this screen active. Background and locked-screen tracking depend on company/browser policy.</p>
+      <p id="tracker-note" class="note">Keep Edge open. Background tracking depends on company/browser policy.</p>
     </section>
   </main>
 
@@ -50,8 +44,13 @@
     <form method="dialog">
       <header><div><span class="eyebrow">PHONE SETTINGS</span><h2>Sensors & screen</h2></div><button class="icon-button" value="cancel" aria-label="Close">×</button></header>
       <label class="switch-row"><span>Keep screen awake<small>Uses the browser wake-lock API when supported.</small></span><input id="wake-lock-enabled" type="checkbox" checked></label>
-      <button id="enable-sensors" class="secondary full" type="button">Enable microphone and motion sensors</button>
-      <p class="note">Microphone level is relative dBFS, not calibrated dBA. Automatic incident detection is experimental and can produce false alarms.</p>
+      <button id="enable-sensors" class="secondary full" type="button">Enable / retry microphone and motion</button>
+      <dl class="sensor-diagnostics">
+        <div><dt>Microphone</dt><dd id="microphone-status">Not requested</dd></div>
+        <div><dt>Motion</dt><dd id="motion-status">Not requested</dd></div>
+      </dl>
+      <p id="sensor-diagnostic" class="note">Edge will ask for site permission. On a managed device, policy can block access without showing a prompt.</p>
+      <p class="note">Microphone level is relative dBFS, not calibrated dBA. Audio is processed locally and is never recorded or uploaded. Automatic incident detection is experimental.</p>
       <button class="primary full" value="cancel">Done</button>
     </form>
   </dialog>

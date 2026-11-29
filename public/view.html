@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="theme-color" content="#090b0e">
-  <title>Live map | TGR-WRT Vehicle Status V3</title>
+  <title>Live map | TGR-WRT Vehicle Status V3.1</title>
   <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
   <link rel="stylesheet" href="/styles.css">
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" defer></script>
@@ -12,7 +12,7 @@
 </head>
 <body class="viewer-page">
   <header class="app-header">
-    <div class="brand"><img src="/tgr-wrt-wordmark.svg" alt="TGR-WRT"><span>VEHICLE STATUS <b>V3</b></span></div>
+    <div class="brand"><img class="brand-emblem" src="/toyota-mark.svg" alt="Toyota"><img class="brand-wordmark" src="/tgr-wrt-wordmark.svg" alt="TGR-WRT"><span>VEHICLE STATUS <b>V3.1</b></span></div>
     <div class="header-signals" aria-label="Connection status">
       <span><i id="server-dot" class="signal-light red"></i><b id="server-status">OFFLINE</b></span>
       <span><i id="tracker-dot" class="signal-light red"></i><b id="tracker-status">PHONE OFFLINE</b></span>
@@ -51,7 +51,7 @@
       </section>
 
       <section class="sidebar-section active-section">
-        <div class="section-title"><div><span class="eyebrow">NOTIFICATIONS</span><h2>Active events</h2></div><span id="active-count" class="count-badge">0</span></div>
+        <div class="section-title"><div><span class="eyebrow">NOTIFICATIONS</span><h2>Active events</h2></div><div class="notification-badges"><span id="vehicle-identity-label" class="vehicle-badge">EE</span><span id="outstanding-count" class="outstanding-badge">0 UNACK</span><span id="active-count" class="count-badge">0</span></div></div>
         <div id="active-events" class="active-events"><p class="empty">No active alerts.</p></div>
       </section>
 
@@ -87,9 +87,17 @@
         <label class="switch-row"><span>Enable acceleration monitoring<small>Experimental; acknowledgement never resolves an incident.</small></span><input id="incident-enabled" type="checkbox" checked></label>
         <div class="form-grid"><label>Threshold (g)<input id="incident-threshold" type="number" min="1.1" max="10" step="0.1" value="2.5"></label><label>Cooldown (s)<input id="incident-cooldown" type="number" min="5" max="300" step="5" value="30"></label></div>
       </fieldset>
+      <fieldset><legend>Vehicle identity</legend>
+        <div class="vehicle-identity-settings">
+          <label>Marker preset<select id="vehicle-preset"><option value="EE">EE · red</option><option value="OS">OS · cyan</option><option value="SP">SP · purple</option><option value="TK">TK · green</option><option value="OI">OI · yellow</option><option value="KR">KR · black</option><option value="CUSTOM">Custom · grey</option></select></label>
+          <label>Custom initials<input id="custom-initials" type="text" maxlength="4" pattern="[A-Za-z0-9]{1,4}" value="CAR" disabled></label>
+          <span id="vehicle-preview" class="vehicle-preview" aria-label="Vehicle marker preview">EE</span>
+        </div>
+        <p class="note">The selection is shared with every connected viewer and retained in server memory until Render restarts.</p>
+      </fieldset>
       <fieldset><legend>Notification sound</legend>
         <div class="form-grid"><label>Alarm pattern<select id="alarm-pattern"><option value="urgent">Urgent pulse</option><option value="siren">Siren</option><option value="off">Off</option></select></label><label>Information sound<select id="info-pattern"><option value="chime">Chime</option><option value="beep">Beep</option><option value="off">Off</option></select></label><label>Volume<input id="sound-volume" type="range" min="0" max="1" step="0.05" value="0.7"></label></div>
-        <button id="test-sound" class="secondary" type="button">Test sound</button>
+        <div class="button-row"><button id="test-alarm" class="secondary" type="button">Test selected alarm</button><button id="test-info" class="secondary" type="button">Test selected information sound</button></div>
       </fieldset>
       <p class="note">Settings and history are held only in server/browser memory and reset on restart.</p>
       <button class="primary full" id="save-settings" value="default">Save settings</button>

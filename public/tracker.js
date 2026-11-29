@@ -4,9 +4,10 @@
   const auth = readAuth('tracker');
   const ui = {
     bar: $('connection-bar'), serverLight: $('server-light'), gpsLight: $('gps-light'), connectionText: $('connection-text'), gpsBarText: $('gps-bar-text'),
-    sos: $('sos-button'), ok: $('ok-button'), messageStatus: $('message-status'), messageDetail: $('message-detail'), statusRequest: $('status-request'),
-    gpsState: $('gps-state'), lastUpdate: $('last-update'), speed: $('speed'), heading: $('heading'), accuracy: $('accuracy'), battery: $('battery'), noise: $('noise'), acceleration: $('acceleration'),
-    settings: $('phone-settings'), settingsOpen: $('phone-settings-open'), wakeEnabled: $('wake-lock-enabled'), enableSensors: $('enable-sensors'), note: $('tracker-note')
+    sos: $('sos-button'), ok: $('ok-button'), messagePanel: document.querySelector('.last-message'), messageStatus: $('message-status'), messageDetail: $('message-detail'), statusRequest: $('status-request'),
+    gpsState: $('gps-state'), lastUpdate: $('last-update'),
+    settings: $('phone-settings'), settingsOpen: $('phone-settings-open'), wakeEnabled: $('wake-lock-enabled'), enableSensors: $('enable-sensors'),
+    microphoneStatus: $('microphone-status'), motionStatus: $('motion-status'), sensorDiagnostic: $('sensor-diagnostic'), note: $('tracker-note')
   };
 
   const state = {
@@ -15,8 +16,9 @@
     pendingPositions: new Map(), crewEvents: loadCrewEvents(), currentEventId: null,
     batteryPct: null, noiseDbfs: null, noiseActive: null, accelG: null, motionActive: null,
     monitoring: {noise_enabled: false, noise_threshold_dbfs: -28, noise_duration_ms: 1500, incident_enabled: true, incident_threshold_g: 2.5, incident_cooldown_ms: 30000},
-    microphoneStarted: false, motionStarted: false, noiseAboveSince: null, lastIncidentMs: 0,
-    wakeLock: null, screenWakeWanted: true
+    microphoneStarted: false, microphoneStream: null, microphoneContext: null, microphoneFrame: null,
+    motionStarted: false, noiseAboveSince: null, lastIncidentMs: 0,
+    wakeLock: null, screenWakeWanted: true, statusRequestTimer: null, ackFlashTimer: null, audio: null
   };
 
   if (!auth.token) {
@@ -101,6 +103,7 @@
       if (state.lastPosition) transmitPosition(state.lastPosition);
     } else if (data.type === 'room_state') {
       if (data.monitoring) applyMonitoring(data.monitoring);
+      reconcileCrewEvents(data.events || []);
     } else if (data.type === 'monitoring_updated') {
       applyMonitoring(data.monitoring || {});
     } else if (data.type === 'position_ack') {
@@ -114,10 +117,12 @@
       if (data.event && data.event.resolved_ms && data.event.id === state.currentEventId) {
         ui.messageDetail.textContent = 'Resolved by team.';
       }
+      if (data.event?.kind === 'status_request' && data.event.resolved_ms) clearStatusRequest();
     } else if (data.type === 'control_message' && data.control === 'request_status') {
       ui.statusRequest.classList.remove('hidden');
       navigator.vibrate?.([250, 120, 250]);
-      setTimeout(() => ui.statusRequest.classList.add('hidden'), 30000);
+      clearTimeout(state.statusRequestTimer);
+      state.statusRequestTimer = setTimeout(clearStatusRequest, 30000);
     } else if (data.type === 'event_created' && /^service_/.test(data.event?.kind || '')) {
       ui.messageDetail.textContent = data.event.kind === 'service_arrival' ? 'Arrived at SERVICE.' : 'Departed SERVICE.';
     } else if (data.type === 'session_started') {
@@ -129,8 +134,45 @@
     state.monitoring = {...state.monitoring, ...next};
     if (!state.monitoring.noise_enabled) {
       state.noiseActive = null;
-      ui.noise.textContent = state.microphoneStarted ? 'Disabled by team' : 'Off';
+      if (state.microphoneStarted) ui.microphoneStatus.textContent = 'Ready · monitoring disabled by team';
+    } else if (state.microphoneStarted) {
+      ui.microphoneStatus.textContent = 'Active';
     }
+  }
+
+  function clearStatusRequest() {
+    clearTimeout(state.statusRequestTimer);
+    ui.statusRequest.classList.add('hidden');
+  }
+
+  function reconcileCrewEvents(serverEvents) {
+    const serverById = new Map(serverEvents.filter((event) => ['crew_sos', 'crew_ok', 'possible_incident'].includes(event.kind)).map((event) => [event.id, event]));
+    Object.values(state.crewEvents).forEach((record) => {
+      const serverEvent = serverById.get(record.event_id);
+      if (serverEvent) {
+        record.delivered = true;
+        record.delivered_ms = serverEvent.delivered_ms || record.delivered_ms;
+        if (serverEvent.acknowledged_ms) {
+          record.acknowledged = true;
+          record.acknowledged_ms = serverEvent.acknowledged_ms;
+        }
+      } else if (!record.acknowledged) {
+        // Render may have restarted while the phone was disconnected. Re-send safely;
+        // event IDs make delivery idempotent when the server still has the record.
+        record.delivered = false;
+      }
+    });
+    saveCrewEvents();
+    const pending = Object.values(state.crewEvents).filter((record) => !record.acknowledged).sort((a, b) => b.created_ms - a.created_ms)[0];
+    const acknowledged = serverEvents
+      .filter((event) => state.crewEvents[event.id] && event.acknowledged_ms)
+      .sort((a, b) => b.acknowledged_ms - a.acknowledged_ms)[0];
+    if (pending) {
+      state.currentEventId = pending.event_id;
+      ui.messageStatus.textContent = pending.delivered ? `${crewLabel(pending.kind)} · AWAITING TEAM ACKNOWLEDGEMENT` : `${crewLabel(pending.kind)} · RETRYING DELIVERY`;
+      ui.messageDetail.textContent = pending.delivered ? 'Server delivery confirmed.' : 'Connection restored; retrying with the original message ID.';
+    } else if (acknowledged) handleTeamAck(acknowledged);
+    retryCrewEvents();
   }
 
   function crewLabel(kind) { return kind === 'crew_sos' ? 'SOS' : kind === 'crew_ok' ? 'CREW OK' : 'POSSIBLE INCIDENT'; }
@@ -143,6 +185,11 @@
     ui.messageStatus.textContent = `${crewLabel(kind)} · SENDING`;
     ui.messageDetail.textContent = 'Waiting for server delivery confirmation.';
     sendCrewEvent(record);
+    if (kind === 'crew_ok') playCrewOkTone();
+    if (kind === 'crew_ok' || kind === 'crew_sos') {
+      clearTimeout(state.statusRequestTimer);
+      state.statusRequestTimer = setTimeout(clearStatusRequest, 2000);
+    }
     navigator.vibrate?.(kind === 'crew_sos' ? [300, 100, 300] : 160);
   }
   function sendCrewEvent(record) {
@@ -161,7 +208,8 @@
     if (!record || !data.delivered) return;
     record.delivered = true; record.delivered_ms = data.server_time_ms || Date.now(); saveCrewEvents();
     state.currentEventId = record.event_id;
-    ui.messageStatus.textContent = `${crewLabel(record.kind)} · DELIVERED TO SERVER`;
+    const time = new Date(record.delivered_ms).toLocaleTimeString();
+    ui.messageStatus.textContent = record.kind === 'crew_ok' ? `CREW OK SENT · ${time}` : `${crewLabel(record.kind)} DELIVERED · ${time}`;
     ui.messageDetail.textContent = record.kind === 'crew_ok' ? 'Waiting for Team Acknowledgement.' : 'Waiting for Team Acknowledgement. Keep official safety communications active.';
   }
   function handleTeamAck(event) {
@@ -172,8 +220,36 @@
       state.currentEventId = event.id;
       ui.messageStatus.textContent = `${crewLabel(event.kind)} · TEAM ACKNOWLEDGED`;
       ui.messageDetail.textContent = `Team acknowledgement received ${new Date(event.acknowledged_ms).toLocaleTimeString()}.`;
+      ui.messagePanel.classList.remove('ack-flash');
+      void ui.messagePanel.offsetWidth;
+      ui.messagePanel.classList.add('ack-flash');
+      clearTimeout(state.ackFlashTimer);
+      state.ackFlashTimer = setTimeout(() => ui.messagePanel.classList.remove('ack-flash'), 10000);
       navigator.vibrate?.([120, 70, 120]);
     }
+  }
+
+  function phoneAudioContext() {
+    state.audio ||= new (window.AudioContext || window.webkitAudioContext)();
+    if (state.audio.state === 'suspended') state.audio.resume();
+    return state.audio;
+  }
+  function phoneTone(frequency, duration, offset, volume) {
+    try {
+      const context = phoneAudioContext();
+      const oscillator = context.createOscillator();
+      const gain = context.createGain();
+      oscillator.type = 'sine'; oscillator.frequency.value = frequency;
+      gain.gain.setValueAtTime(0.0001, context.currentTime + offset);
+      gain.gain.exponentialRampToValueAtTime(volume, context.currentTime + offset + .012);
+      gain.gain.exponentialRampToValueAtTime(0.0001, context.currentTime + offset + duration);
+      oscillator.connect(gain).connect(context.destination);
+      oscillator.start(context.currentTime + offset); oscillator.stop(context.currentTime + offset + duration + .02);
+    } catch { /* Visual confirmation remains available if browser audio is blocked. */ }
+  }
+  function playCrewOkTone() {
+    phoneTone(660, .12, 0, .06);
+    phoneTone(880, .15, .13, .055);
   }
   function markUndelivered() {
     const record = state.crewEvents[state.currentEventId];
@@ -188,6 +264,7 @@
     const cancel = () => { clearTimeout(timer); timer = null; button.classList.remove('holding'); };
     button.addEventListener('pointerdown', (event) => {
       event.preventDefault(); fired = false; button.setPointerCapture?.(event.pointerId); button.classList.add('holding');
+      if (kind === 'crew_ok') { try { phoneAudioContext(); } catch { /* Visual confirmation remains available. */ } }
       timer = setTimeout(() => {
         fired = true; button.classList.remove('holding'); button.classList.add('sent');
         triggerCrewEvent(kind); setTimeout(() => button.classList.remove('sent'), 550);
@@ -204,9 +281,7 @@
     state.watchId = navigator.geolocation.watchPosition((position) => {
       state.lastPosition = position; state.lastPositionMs = Date.now(); state.gpsFresh = true;
       setLight(ui.gpsLight, 'green'); ui.gpsBarText.textContent = 'GPS LIVE'; ui.gpsState.textContent = 'Active';
-      ui.speed.textContent = position.coords.speed == null ? '—' : `${(position.coords.speed * 3.6).toFixed(1)} km/h`;
-      ui.heading.textContent = position.coords.heading == null ? '—' : `${Math.round(position.coords.heading)}°`;
-      ui.accuracy.textContent = `${position.coords.accuracy.toFixed(1)} m`; ui.lastUpdate.textContent = 'just now';
+      ui.lastUpdate.textContent = `just now · ±${position.coords.accuracy.toFixed(1)} m`;
       transmitPosition(position);
     }, (error) => {
       state.gpsFresh = false; setLight(ui.gpsLight, 'red'); ui.gpsBarText.textContent = 'GPS ERROR';
@@ -226,33 +301,74 @@
   }
 
   async function setupBattery() {
-    if (!navigator.getBattery) { ui.battery.textContent = 'Unsupported'; return; }
+    if (!navigator.getBattery) return;
     try {
       const battery = await navigator.getBattery();
-      const update = () => { state.batteryPct = Math.round(battery.level * 100); ui.battery.textContent = `${state.batteryPct}%${battery.charging ? ' · charging' : ''}`; };
+      const update = () => { state.batteryPct = Math.round(battery.level * 100); };
       update(); battery.addEventListener('levelchange', update); battery.addEventListener('chargingchange', update);
-    } catch { ui.battery.textContent = 'Unavailable'; }
+    } catch { state.batteryPct = null; }
+  }
+  function microphoneFailure(error) {
+    const name = error?.name || '';
+    if (!window.isSecureContext) return 'Secure HTTPS connection required.';
+    if (name === 'NotAllowedError' || name === 'SecurityError') return 'Permission denied or blocked by managed Edge policy. Allow Microphone for this site in Edge settings, then retry.';
+    if (name === 'NotFoundError' || name === 'DevicesNotFoundError') return 'No microphone was reported by the browser.';
+    if (name === 'NotReadableError' || name === 'TrackStartError') return 'Microphone is already in use or unavailable to Edge.';
+    if (name === 'OverconstrainedError') return 'The microphone cannot satisfy the requested audio settings.';
+    if (name === 'AbortError') return 'Microphone activation was interrupted. Retry.';
+    return `Audio processing error${error?.message ? `: ${error.message}` : '.'}`;
+  }
+  function setMicrophoneDiagnostic(status, detail) {
+    ui.microphoneStatus.textContent = status;
+    ui.sensorDiagnostic.textContent = detail;
   }
   async function startMicrophone() {
-    if (!state.monitoring.noise_enabled) { ui.noise.textContent = 'Disabled by team'; return; }
+    if (state.microphoneStarted) {
+      if (state.microphoneContext?.state === 'suspended') await state.microphoneContext.resume();
+      setMicrophoneDiagnostic(state.monitoring.noise_enabled ? 'Active' : 'Ready · monitoring disabled by team', 'Microphone access is already active. Audio is processed locally and is never recorded or uploaded.');
+      return;
+    }
+    if (!window.isSecureContext) { setMicrophoneDiagnostic('Blocked', 'Secure HTTPS connection required.'); return; }
+    if (!navigator.mediaDevices?.getUserMedia) { setMicrophoneDiagnostic('Unsupported', 'This Edge build or company policy does not expose browser microphone access.'); return; }
+    setMicrophoneDiagnostic('Requesting permission…', 'If no prompt appears, check Edge site permissions and company policy.');
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({audio: {echoCancellation: false, noiseSuppression: false, autoGainControl: false}});
-      const context = new AudioContext(); const source = context.createMediaStreamSource(stream); const analyser = context.createAnalyser();
-      analyser.fftSize = 1024; source.connect(analyser); const samples = new Float32Array(analyser.fftSize); state.microphoneStarted = true;
+      if (navigator.permissions?.query) {
+        try {
+          const permission = await navigator.permissions.query({name: 'microphone'});
+          if (permission.state === 'denied') throw new DOMException('Microphone permission is denied.', 'NotAllowedError');
+        } catch (error) {
+          if (error?.name === 'NotAllowedError') throw error;
+          // Edge versions that do not support the microphone permission query can still use getUserMedia.
+        }
+      }
+      const stream = await navigator.mediaDevices.getUserMedia({audio: {echoCancellation: false, noiseSuppression: false, autoGainControl: false}, video: false});
+      const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+      if (!AudioContextClass) throw new DOMException('Web Audio is unavailable.', 'NotSupportedError');
+      const context = new AudioContextClass({latencyHint: 'interactive'});
+      if (context.state === 'suspended') await context.resume();
+      const source = context.createMediaStreamSource(stream); const analyser = context.createAnalyser();
+      analyser.fftSize = 1024; source.connect(analyser); const samples = new Float32Array(analyser.fftSize);
+      state.microphoneStream = stream; state.microphoneContext = context; state.microphoneStarted = true;
+      setMicrophoneDiagnostic(state.monitoring.noise_enabled ? 'Active' : 'Ready · monitoring disabled by team', 'Permission granted. Audio is processed locally only; no recording or stream is sent.');
       const sample = () => {
+        if (!state.microphoneStarted || context.state === 'closed') return;
         analyser.getFloatTimeDomainData(samples); let sum = 0; for (const value of samples) sum += value * value;
         const rms = Math.sqrt(sum / samples.length); state.noiseDbfs = Math.max(-100, 20 * Math.log10(rms || 0.00001));
-        const above = state.noiseDbfs >= state.monitoring.noise_threshold_dbfs;
+        const above = state.monitoring.noise_enabled && state.noiseDbfs >= state.monitoring.noise_threshold_dbfs;
         if (above && state.noiseAboveSince == null) state.noiseAboveSince = Date.now();
         if (!above) state.noiseAboveSince = null;
-        state.noiseActive = above && Date.now() - state.noiseAboveSince >= state.monitoring.noise_duration_ms;
-        ui.noise.textContent = `${state.noiseDbfs.toFixed(0)} dBFS${state.noiseActive ? ' · ACTIVE' : ''}`;
-        requestAnimationFrame(sample);
+        state.noiseActive = state.monitoring.noise_enabled ? above && Date.now() - state.noiseAboveSince >= state.monitoring.noise_duration_ms : null;
+        if (state.monitoring.noise_enabled) ui.microphoneStatus.textContent = `${state.noiseDbfs.toFixed(0)} dBFS${state.noiseActive ? ' · ACTIVE' : ''}`;
+        state.microphoneFrame = requestAnimationFrame(sample);
       };
       sample();
-    } catch (error) { ui.noise.textContent = 'Permission unavailable'; ui.note.textContent = `Microphone not active: ${error.message}`; }
+    } catch (error) {
+      state.microphoneStarted = false;
+      setMicrophoneDiagnostic('Unavailable', microphoneFailure(error));
+    }
   }
   async function startMotion() {
+    if (state.motionStarted) { ui.motionStatus.textContent = 'Active'; return; }
     try {
       if (typeof DeviceMotionEvent !== 'undefined' && typeof DeviceMotionEvent.requestPermission === 'function') {
         const permission = await DeviceMotionEvent.requestPermission(); if (permission !== 'granted') throw new Error('permission denied');
@@ -261,13 +377,13 @@
         const a = event.accelerationIncludingGravity || event.acceleration;
         if (!a || [a.x, a.y, a.z].some((v) => typeof v !== 'number')) return;
         const g = Math.sqrt(a.x ** 2 + a.y ** 2 + a.z ** 2) / 9.80665;
-        state.accelG = g; state.motionActive = Math.abs(g - 1) > 0.18; ui.acceleration.textContent = `${g.toFixed(2)} g${state.motionActive ? ' · ACTIVE' : ''}`;
+        state.accelG = g; state.motionActive = Math.abs(g - 1) > 0.18; ui.motionStatus.textContent = `${g.toFixed(2)} g${state.motionActive ? ' · ACTIVE' : ''}`;
         if (state.monitoring.incident_enabled && g >= state.monitoring.incident_threshold_g && Date.now() - state.lastIncidentMs >= state.monitoring.incident_cooldown_ms) {
           state.lastIncidentMs = Date.now(); triggerCrewEvent('possible_incident', `Acceleration ${g.toFixed(2)} g`);
         }
       });
-      state.motionStarted = true;
-    } catch (error) { ui.acceleration.textContent = `Unavailable · ${error.message}`; }
+      state.motionStarted = true; ui.motionStatus.textContent = 'Active';
+    } catch (error) { ui.motionStatus.textContent = `Unavailable · ${error.message}`; }
   }
   async function requestWakeLock() {
     if (!state.screenWakeWanted || !navigator.wakeLock) return;
