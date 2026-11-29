@@ -1,503 +1,365 @@
 """TGR-WRT Vehicle Status V3.1 server.
 
-Memory-only FastAPI/WebSocket service for one vehicle tracker and any number of
-team viewers.  Existing Render deployments can keep their TRACKER_TOKEN,
-VIEWER_TOKEN and MAPTILER_KEY environment variables.
+Run locally or on Render with: python server.py
+The process serves the single-page UI, a health endpoint, public config and the
+tracker/viewer WebSocket relay. Runtime state is intentionally in memory, as in
+V3; an application restart starts a fresh monitoring session but keeps browser
+settings stored in localStorage.
 """
 from __future__ import annotations
 
 import asyncio
+import json
 import math
 import os
-import secrets
+import re
 import time
-from collections import OrderedDict
+import uuid
 from copy import deepcopy
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
+APP_VERSION = "3.1.1"
 ROOT = Path(__file__).resolve().parent
 PUBLIC = ROOT / "public"
+MAX_ROUTE_POINTS = 5000
+MAX_EVENTS = 500
 
 
-def iso_now() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+def now_ms() -> int:
+    return int(time.time() * 1000)
 
 
-def haversine_m(a: dict[str, Any], b: dict[str, Any]) -> float:
-    radius = 6_371_000.0
-    lat1, lat2 = math.radians(float(a["lat"])), math.radians(float(b["lat"]))
-    dlat = lat2 - lat1
-    dlon = math.radians(float(b["lng"]) - float(a["lng"]))
-    h = math.sin(dlat / 2) ** 2 + math.cos(lat1) * math.cos(lat2) * math.sin(dlon / 2) ** 2
-    return radius * 2 * math.atan2(math.sqrt(h), math.sqrt(1 - h))
+def env_token(name: str, development_default: str) -> str:
+    value = os.getenv(name, "").strip()
+    return value or development_default
 
 
-IDENTITIES = {
-    "EE": {"label": "EE", "color": "#e30613", "textColor": "#ffffff"},
-    "OS": {"label": "OS", "color": "#00a9df", "textColor": "#ffffff"},
-    "SP": {"label": "SP", "color": "#7337a6", "textColor": "#ffffff"},
-    "TK": {"label": "TK", "color": "#00a94f", "textColor": "#ffffff"},
-    "OI": {"label": "OI", "color": "#f5bd00", "textColor": "#111111"},
-    "KR": {"label": "KR", "color": "#111111", "textColor": "#ffffff"},
-    "CUSTOM": {"label": "CAR", "color": "#70757d", "textColor": "#ffffff"},
-}
+TRACKER_TOKEN = env_token("TRACKER_TOKEN", "tracker")
+VIEWER_TOKEN = env_token("VIEWER_TOKEN", "viewer")
+MAPTILER_KEY = os.getenv("MAPTILER_KEY", "").strip()
 
 DEFAULT_SETTINGS: dict[str, Any] = {
-    "vehicle": {"preset": "EE", "customInitials": "CAR"},
-    "service": {"enabled": True, "radiusM": 10, "confirmSeconds": 10, "hysteresisM": 5},
-    "microphone": {"enabled": False, "thresholdDbfs": -28, "durationSeconds": 20},
-    "motion": {"enabled": False, "impactThresholdG": 4.5, "cooldownSeconds": 20},
-    "sounds": {
-        "enabled": True,
-        "notificationEnabled": True,
-        "alarmEnabled": True,
-        "notificationStyle": "chime",
-        "alarmStyle": "siren",
-        "notificationVolume": 0.55,
-        "alarmVolume": 0.8,
-    },
-}
-
-ALLOWED_SOUND_STYLES = {
-    "notificationStyle": {"chime", "ping", "soft"},
-    "alarmStyle": {"siren", "pulse", "bell"},
+    "staleSeconds": 15,
+    "offlineSeconds": 45,
+    "serviceDiameter": 20,
+    "serviceConfirmSeconds": 5,
+    "serviceHysteresis": 5,
+    "noiseThreshold": 70,
+    "noiseSeconds": 20,
+    "impactThreshold": 3.2,
+    "impactFilterMs": 1200,
+    "notificationSound": "double",
+    "alarmSound": "urgent",
+    "soundEnabled": True,
+    "microphoneEnabled": False,
+    "motionEnabled": False,
 }
 
 
-def clean_initials(value: Any) -> str:
-    text = "".join(ch for ch in str(value or "").upper() if ch.isalnum())
-    return (text[:3] or "CAR")
+def initial_state() -> dict[str, Any]:
+    return {
+        "version": APP_VERSION,
+        "startedAt": now_ms(),
+        "telemetry": None,
+        "route": [],
+        "settings": deepcopy(DEFAULT_SETTINGS),
+        "service": None,
+        "vehicle": {"preset": "EE", "initials": "EE", "color": "#ef1b24"},
+        "events": [],
+        "pendingMessages": {},
+        "incidents": {},
+        "statusRequest": None,
+        "connections": {"tracker": 0, "viewer": 0},
+    }
 
 
-def merge_settings(current: dict[str, Any], patch: dict[str, Any]) -> dict[str, Any]:
-    """Merge and validate the settings accepted from a viewer."""
-    result = deepcopy(current)
-    if not isinstance(patch, dict):
-        return result
+state = initial_state()
+state_lock = asyncio.Lock()
+clients: dict[str, set[WebSocket]] = {"tracker": set(), "viewer": set()}
 
-    vehicle = patch.get("vehicle")
-    if isinstance(vehicle, dict):
-        preset = str(vehicle.get("preset", result["vehicle"]["preset"])).upper()
-        if preset in IDENTITIES:
-            result["vehicle"]["preset"] = preset
-        result["vehicle"]["customInitials"] = clean_initials(
-            vehicle.get("customInitials", result["vehicle"]["customInitials"])
-        )
-
-    service = patch.get("service")
-    if isinstance(service, dict):
-        result["service"]["enabled"] = bool(service.get("enabled", result["service"]["enabled"]))
-        result["service"]["radiusM"] = max(5.0, min(500.0, float(service.get("radiusM", result["service"]["radiusM"]))))
-        result["service"]["confirmSeconds"] = max(0.0, min(60.0, float(service.get("confirmSeconds", result["service"]["confirmSeconds"]))))
-        result["service"]["hysteresisM"] = max(0.0, min(50.0, float(service.get("hysteresisM", result["service"]["hysteresisM"]))))
-
-    microphone = patch.get("microphone")
-    if isinstance(microphone, dict):
-        result["microphone"]["enabled"] = bool(microphone.get("enabled", result["microphone"]["enabled"]))
-        result["microphone"]["thresholdDbfs"] = max(-90.0, min(-1.0, float(microphone.get("thresholdDbfs", result["microphone"]["thresholdDbfs"]))))
-        result["microphone"]["durationSeconds"] = max(1.0, min(120.0, float(microphone.get("durationSeconds", result["microphone"]["durationSeconds"]))))
-
-    motion = patch.get("motion")
-    if isinstance(motion, dict):
-        result["motion"]["enabled"] = bool(motion.get("enabled", result["motion"]["enabled"]))
-        result["motion"]["impactThresholdG"] = max(1.5, min(16.0, float(motion.get("impactThresholdG", result["motion"]["impactThresholdG"]))))
-        result["motion"]["cooldownSeconds"] = max(5.0, min(300.0, float(motion.get("cooldownSeconds", result["motion"]["cooldownSeconds"]))))
-
-    sounds = patch.get("sounds")
-    if isinstance(sounds, dict):
-        for key in ("enabled", "notificationEnabled", "alarmEnabled"):
-            result["sounds"][key] = bool(sounds.get(key, result["sounds"][key]))
-        for key, allowed in ALLOWED_SOUND_STYLES.items():
-            candidate = str(sounds.get(key, result["sounds"][key]))
-            if candidate in allowed:
-                result["sounds"][key] = candidate
-        for key in ("notificationVolume", "alarmVolume"):
-            result["sounds"][key] = max(0.0, min(1.0, float(sounds.get(key, result["sounds"][key]))))
-    return result
+app = FastAPI(title="TGR-WRT Vehicle Status", version=APP_VERSION)
 
 
-def identity_view(settings: dict[str, Any]) -> dict[str, str]:
-    preset = settings["vehicle"]["preset"]
-    identity = deepcopy(IDENTITIES[preset])
-    if preset == "CUSTOM":
-        identity["label"] = clean_initials(settings["vehicle"]["customInitials"])
-    identity["preset"] = preset
-    return identity
+def public_snapshot() -> dict[str, Any]:
+    snap = deepcopy(state)
+    snap["pendingMessages"] = list(snap["pendingMessages"].values())
+    snap["incidents"] = list(snap["incidents"].values())
+    return snap
 
 
-class VehicleState:
-    def __init__(self) -> None:
-        self.lock = asyncio.Lock()
-        self.clients: dict[WebSocket, str] = {}
-        self.latest: dict[str, Any] | None = None
-        self.route: list[dict[str, Any]] = []
-        self.history: list[dict[str, Any]] = []
-        self.settings = deepcopy(DEFAULT_SETTINGS)
-        self.service_center: dict[str, float] | None = None
-        self.service_state: str = "unknown"
-        self.service_pending: tuple[str, float] | None = None
-        self.messages: OrderedDict[str, dict[str, Any]] = OrderedDict()
-        self.incidents: OrderedDict[str, dict[str, Any]] = OrderedDict()
-        self.requests: OrderedDict[str, dict[str, Any]] = OrderedDict()
-        self.events: list[dict[str, Any]] = []
-        self.sensor: dict[str, Any] = {"microphone": {"state": "off"}, "motion": {"state": "off"}}
-        self.session_started = iso_now()
+async def safe_send(ws: WebSocket, payload: dict[str, Any]) -> bool:
+    try:
+        await ws.send_json(payload)
+        return True
+    except Exception:
+        return False
 
-    def log_event(self, event_type: str, label: str, **extra: Any) -> dict[str, Any]:
-        event = {"id": secrets.token_urlsafe(8), "type": event_type, "label": label, "createdAt": iso_now(), **extra}
-        self.events.append(event)
-        self.events = self.events[-500:]
-        return event
 
-    def outstanding(self) -> int:
-        return sum(1 for item in self.messages.values() if item.get("requiresAcknowledgement") and not item.get("acknowledgedAt"))
+async def broadcast(payload: dict[str, Any], roles: tuple[str, ...] = ("tracker", "viewer")) -> None:
+    dead: list[tuple[str, WebSocket]] = []
+    for role in roles:
+        for ws in tuple(clients[role]):
+            if not await safe_send(ws, payload):
+                dead.append((role, ws))
+    for role, ws in dead:
+        clients[role].discard(ws)
+    if dead:
+        state["connections"] = {key: len(value) for key, value in clients.items()}
 
-    def snapshot(self) -> dict[str, Any]:
-        return {
-            "type": "snapshot",
-            "serverTime": iso_now(),
-            "latest": self.latest,
-            "route": self.route[-10_000:],
-            "history": self.history[-10:],
-            "settings": self.settings,
-            "identity": identity_view(self.settings),
-            "serviceCenter": self.service_center,
-            "serviceState": self.service_state,
-            "messages": list(self.messages.values())[-200:],
-            "incidents": list(self.incidents.values())[-200:],
-            "requests": list(self.requests.values())[-20:],
-            "events": self.events[-200:],
-            "sensor": self.sensor,
-            "outstanding": self.outstanding(),
-            "sessionStarted": self.session_started,
-        }
 
-    async def send(self, ws: WebSocket, payload: dict[str, Any]) -> None:
-        try:
-            await ws.send_json(payload)
-        except Exception:
-            self.clients.pop(ws, None)
+async def broadcast_snapshot() -> None:
+    await broadcast({"type": "snapshot", "state": public_snapshot()})
 
-    async def broadcast(self, payload: dict[str, Any], roles: set[str] | None = None) -> None:
-        targets = [(ws, role) for ws, role in list(self.clients.items()) if roles is None or role in roles]
-        if not targets:
-            return
-        await asyncio.gather(*(self.send(ws, payload) for ws, _ in targets), return_exceptions=True)
 
-    async def broadcast_snapshot(self) -> None:
-        await self.broadcast(self.snapshot())
+def clean_float(value: Any, low: float, high: float) -> float | None:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) and low <= number <= high else None
 
-    async def clear_answered_request(self, request_id: str) -> None:
-        await asyncio.sleep(2)
-        async with self.lock:
-            request = self.requests.get(request_id)
-            if not request or not request.get("answeredAt"):
+
+def add_event(kind: str, label: str, level: str = "info", **extra: Any) -> dict[str, Any]:
+    event = {
+        "id": extra.pop("id", uuid.uuid4().hex),
+        "kind": kind,
+        "label": label,
+        "level": level,
+        "timestamp": extra.pop("timestamp", now_ms()),
+        **extra,
+    }
+    state["events"].append(event)
+    state["events"] = state["events"][-MAX_EVENTS:]
+    return event
+
+
+def incident_from_message(message: dict[str, Any]) -> dict[str, Any] | None:
+    telemetry = state.get("telemetry") or {}
+    lat = clean_float(message.get("lat", telemetry.get("lat")), -90, 90)
+    lon = clean_float(message.get("lon", telemetry.get("lon")), -180, 180)
+    if lat is None or lon is None:
+        return None
+    incident = {
+        "id": message["id"],
+        "messageId": message["id"],
+        "kind": message["kind"],
+        "label": message["label"],
+        "timestamp": message["timestamp"],
+        "lat": lat,
+        "lon": lon,
+    }
+    state["incidents"][incident["id"]] = incident
+    return incident
+
+
+async def process_message(role: str, ws: WebSocket, data: dict[str, Any]) -> None:
+    msg_type = str(data.get("type", ""))
+    async with state_lock:
+        if role == "tracker" and msg_type == "telemetry":
+            lat = clean_float(data.get("lat"), -90, 90)
+            lon = clean_float(data.get("lon"), -180, 180)
+            if lat is None or lon is None:
+                await safe_send(ws, {"type": "error", "message": "Invalid coordinates"})
                 return
-            self.requests.pop(request_id, None)
-        await self.broadcast({"type": "status_request_cleared", "requestId": request_id})
-
-    async def handle_gps(self, data: dict[str, Any]) -> None:
-        try:
-            point = {
-                "lat": float(data["lat"]),
-                "lng": float(data["lng"]),
-                "accuracy": max(0.0, float(data.get("accuracy") or 0)),
-                "speedKph": max(0.0, float(data.get("speedKph") or 0)),
-                "heading": None if data.get("heading") is None else float(data["heading"]) % 360,
-                "timestamp": str(data.get("timestamp") or iso_now()),
-                "receivedAt": iso_now(),
+            telemetry = {
+                "lat": lat,
+                "lon": lon,
+                "accuracy": clean_float(data.get("accuracy"), 0, 100000),
+                "speed": clean_float(data.get("speed"), 0, 200),
+                "heading": clean_float(data.get("heading"), 0, 360),
+                "battery": clean_float(data.get("battery"), 0, 100),
+                "noise": clean_float(data.get("noise"), 0, 100),
+                "engineActive": bool(data.get("engineActive", False)),
+                "motion": str(data.get("motion", "monitoring"))[:40],
+                "timestamp": now_ms(),
             }
-        except (KeyError, TypeError, ValueError):
+            state["telemetry"] = telemetry
+            point = {k: telemetry[k] for k in ("lat", "lon", "speed", "heading", "timestamp")}
+            route = state["route"]
+            if not route or telemetry["timestamp"] - route[-1]["timestamp"] >= 900:
+                route.append(point)
+                del route[:-MAX_ROUTE_POINTS]
+            await broadcast({"type": "telemetry", "telemetry": telemetry}, ("viewer", "tracker"))
             return
-        async with self.lock:
-            self.latest = point
-            if not self.route or haversine_m(self.route[-1], point) >= 1.0 or point["speedKph"] > 2:
-                self.route.append(point)
-                self.route = self.route[-10_000:]
-            service_event = self._evaluate_service(point)
-        await self.broadcast({"type": "gps", "point": point})
-        if service_event:
-            await self.broadcast(service_event)
 
-    def _evaluate_service(self, point: dict[str, Any]) -> dict[str, Any] | None:
-        cfg = self.settings["service"]
-        if not cfg["enabled"] or not self.service_center:
-            self.service_pending = None
-            return None
-        distance = haversine_m(point, self.service_center)
-        allowance = min(point.get("accuracy") or 0, cfg["radiusM"])
-        enter_limit = cfg["radiusM"] + allowance
-        exit_limit = cfg["radiusM"] + cfg["hysteresisM"] + allowance
-        candidate = "inside" if distance <= enter_limit else "outside" if distance >= exit_limit else self.service_state
-        if self.service_state == "unknown":
-            self.service_state = candidate
-            return None
-        if candidate == self.service_state:
-            self.service_pending = None
-            return None
-        now = time.monotonic()
-        if not self.service_pending or self.service_pending[0] != candidate:
-            self.service_pending = (candidate, now)
-            return None
-        if now - self.service_pending[1] < cfg["confirmSeconds"]:
-            return None
-        self.service_state = candidate
-        self.service_pending = None
-        label = "Arrived at service" if candidate == "inside" else "Left service"
-        event = self.log_event("service", label, distanceM=round(distance, 1))
-        return {"type": "service_event", "state": candidate, "event": event}
-
-    async def crew_message(self, ws: WebSocket, data: dict[str, Any]) -> None:
-        message_id = clean_message_id(data.get("id"))
-        kind = str(data.get("messageType", "")).lower()
-        if kind not in {"crew_ok", "sos"} or not message_id:
+        if role == "tracker" and msg_type in {"crew_message", "incident"}:
+            requested_kind = str(data.get("kind", "SOS" if msg_type == "crew_message" else "INCIDENT")).upper()
+            kind = requested_kind if requested_kind in {"SOS", "OK", "INCIDENT"} else "INCIDENT"
+            message_id = str(data.get("id") or uuid.uuid4().hex)[:80]
+            if message_id in state["pendingMessages"]:
+                await safe_send(ws, {"type": "server_receipt", "id": message_id, "duplicate": True})
+                return
+            labels = {"SOS": "CREW SOS", "OK": "CREW OK", "INCIDENT": "POSSIBLE INCIDENT"}
+            message = {
+                "id": message_id,
+                "kind": kind,
+                "label": labels[kind],
+                "timestamp": now_ms(),
+                "acknowledged": False,
+                "acknowledgedAt": None,
+                "resolved": False,
+            }
+            state["pendingMessages"][message_id] = message
+            add_event("crew_message" if kind in {"SOS", "OK"} else "incident", labels[kind],
+                      "alarm" if kind in {"SOS", "INCIDENT"} else "notice", id=message_id,
+                      timestamp=message["timestamp"])
+            incident = incident_from_message(message) if kind in {"SOS", "INCIDENT"} else None
+            await safe_send(ws, {"type": "server_receipt", "id": message_id, "kind": kind})
+            await broadcast({"type": "crew_message", "message": message, "incident": incident})
+            if state.get("statusRequest") and state["statusRequest"].get("active"):
+                state["statusRequest"]["active"] = False
+                state["statusRequest"]["answeredAt"] = now_ms()
+                await broadcast({"type": "status_answered", "kind": kind, "hideAfterMs": 2000})
             return
-        incident = None
-        async with self.lock:
-            existing = self.messages.get(message_id)
-            if existing:
-                message = existing
-            else:
-                request_id = str(data.get("requestId") or "") or None
-                message = {
-                    "id": message_id,
-                    "messageType": kind,
-                    "label": "CREW OK" if kind == "crew_ok" else "CREW SOS",
-                    "createdAt": str(data.get("createdAt") or iso_now()),
-                    "receivedAt": iso_now(),
-                    "position": data.get("position") or self.latest,
-                    "speedKph": (data.get("position") or self.latest or {}).get("speedKph"),
-                    "requestId": request_id,
-                    "requiresAcknowledgement": True,
-                    "acknowledgedAt": None,
-                    "resolvedAt": None,
-                    "vehicle": identity_view(self.settings),
-                }
-                self.messages[message_id] = message
-                self.messages = OrderedDict(list(self.messages.items())[-500:])
-                self.log_event(kind, message["label"], messageId=message_id)
-                if kind == "sos":
-                    incident = self._create_incident(message_id, "sos", "CREW SOS", message.get("position"))
-                if request_id and request_id in self.requests:
-                    self.requests[request_id]["answeredAt"] = iso_now()
-                    self.requests[request_id]["answerMessageId"] = message_id
-                    asyncio.create_task(self.clear_answered_request(request_id))
-        await self.send(ws, {"type": "message_receipt", "messageId": message_id, "receivedAt": message["receivedAt"]})
-        await self.broadcast({"type": "crew_message", "message": message, "outstanding": self.outstanding()})
-        if incident:
-            await self.broadcast({"type": "incident_marker", "incident": incident})
-        if message.get("requestId"):
-            await self.broadcast({"type": "status_request_answered", "requestId": message["requestId"], "messageId": message_id})
-        if message.get("acknowledgedAt"):
-            await self.send(ws, {"type": "message_acknowledged", "message": message, "outstanding": self.outstanding()})
 
-    def _create_incident(self, source_id: str, incident_type: str, label: str, position: Any) -> dict[str, Any]:
-        incident_id = f"incident-{source_id}"
-        if incident_id in self.incidents:
-            return self.incidents[incident_id]
-        incident = {
-            "id": incident_id,
-            "sourceMessageId": source_id,
-            "incidentType": incident_type,
-            "label": label,
-            "createdAt": iso_now(),
-            "position": position or self.latest,
-        }
-        self.incidents[incident_id] = incident
-        self.incidents = OrderedDict(list(self.incidents.items())[-500:])
-        return incident
+        if role == "viewer" and msg_type == "acknowledge":
+            message_id = str(data.get("id", ""))
+            message = state["pendingMessages"].get(message_id)
+            if message:
+                message["acknowledged"] = True
+                message["acknowledgedAt"] = now_ms()
+                add_event("acknowledgement", f"TEAM ACKNOWLEDGED {message['kind']}", "notice",
+                          messageId=message_id)
+                await broadcast({"type": "team_ack", "message": deepcopy(message)})
+            return
 
-    async def incident_event(self, data: dict[str, Any]) -> None:
-        source_id = clean_message_id(data.get("id")) or secrets.token_urlsafe(10)
-        async with self.lock:
-            if source_id in self.messages:
-                message = self.messages[source_id]
-                incident = self.incidents.get(f"incident-{source_id}") or self._create_incident(
-                    source_id, "incident", "POSSIBLE INCIDENT", message.get("position")
-                )
-            else:
-                message = {
-                    "id": source_id,
-                    "messageType": "incident",
-                    "label": "POSSIBLE INCIDENT",
-                    "createdAt": str(data.get("createdAt") or iso_now()),
-                    "receivedAt": iso_now(),
-                    "position": data.get("position") or self.latest,
-                    "speedKph": (data.get("position") or self.latest or {}).get("speedKph"),
-                    "requiresAcknowledgement": True,
-                    "acknowledgedAt": None,
-                    "resolvedAt": None,
-                    "vehicle": identity_view(self.settings),
-                    "details": data.get("details") or {},
-                }
-                self.messages[source_id] = message
-                self.log_event("incident", message["label"], messageId=source_id)
-                incident = self._create_incident(source_id, "incident", "POSSIBLE INCIDENT", message.get("position"))
-        await self.broadcast({"type": "crew_message", "message": message, "outstanding": self.outstanding()})
-        await self.broadcast({"type": "incident_marker", "incident": incident})
+        if role == "viewer" and msg_type == "resolve":
+            message = state["pendingMessages"].get(str(data.get("id", "")))
+            if message:
+                message["resolved"] = True
+                message["resolvedAt"] = now_ms()
+                await broadcast_snapshot()
+            return
 
+        if role == "viewer" and msg_type == "delete_incident":
+            incident_id = str(data.get("id", ""))
+            removed = state["incidents"].pop(incident_id, None)
+            if removed:
+                add_event("incident_marker_deleted", "Incident location marker deleted", "info",
+                          incidentId=incident_id)
+                await broadcast({"type": "incident_deleted", "id": incident_id})
+            return
 
-STATE = VehicleState()
+        if role == "tracker" and msg_type == "service_event":
+            inside = bool(data.get("inside"))
+            label = "ARRIVED AT SERVICE" if inside else "LEFT SERVICE"
+            event = add_event("service_arrival" if inside else "service_departure", label, "notice")
+            await broadcast({"type": "service_event", "event": event}, ("viewer", "tracker"))
+            await broadcast_snapshot()
+            return
 
+        if role == "viewer" and msg_type == "request_status":
+            request_id = uuid.uuid4().hex
+            state["statusRequest"] = {"id": request_id, "active": True, "timestamp": now_ms()}
+            add_event("status_request", "TEAM REQUESTED CREW STATUS", "warning", id=request_id)
+            await broadcast({"type": "status_request", "request": state["statusRequest"]})
+            return
 
-def clean_message_id(value: Any) -> str:
-    value = str(value or "")
-    return value[:96] if value and all(ch.isalnum() or ch in "-_.:" for ch in value) else ""
+        if role == "viewer" and msg_type == "set_service":
+            lat = clean_float(data.get("lat"), -90, 90)
+            lon = clean_float(data.get("lon"), -180, 180)
+            diameter = clean_float(data.get("diameter", state["settings"]["serviceDiameter"]), 2, 5000)
+            if lat is not None and lon is not None and diameter is not None:
+                state["service"] = {"lat": lat, "lon": lon, "diameter": diameter, "setAt": now_ms()}
+                add_event("service_set", "SERVICE AREA DEFINED", "info")
+                await broadcast_snapshot()
+            return
 
+        if role == "viewer" and msg_type == "clear_service":
+            state["service"] = None
+            add_event("service_cleared", "SERVICE AREA REMOVED", "info")
+            await broadcast_snapshot()
+            return
 
-def token_for(role: str) -> str:
-    env_name = "TRACKER_TOKEN" if role == "tracker" else "VIEWER_TOKEN"
-    return os.getenv(env_name, "tracker" if role == "tracker" else "viewer")
+        if role == "viewer" and msg_type == "settings":
+            incoming = data.get("settings") if isinstance(data.get("settings"), dict) else {}
+            allowed = DEFAULT_SETTINGS.keys()
+            for key in allowed:
+                if key in incoming:
+                    state["settings"][key] = incoming[key]
+            await broadcast_snapshot()
+            return
 
+        if role == "viewer" and msg_type == "vehicle":
+            vehicle = data.get("vehicle") if isinstance(data.get("vehicle"), dict) else {}
+            initials = "".join(ch for ch in str(vehicle.get("initials", "")) if ch.isalnum())[:3].upper()
+            color = str(vehicle.get("color", "#777777"))[:20]
+            if not re.fullmatch(r"#[0-9a-fA-F]{6}", color):
+                color = "#777777"
+            preset = str(vehicle.get("preset", "CUSTOM"))[:20]
+            if initials:
+                state["vehicle"] = {"preset": preset, "initials": initials, "color": color}
+                await broadcast_snapshot()
+            return
 
-def authorized(role: str, token: str) -> bool:
-    return role in {"tracker", "viewer"} and secrets.compare_digest(token, token_for(role))
+        if role == "viewer" and msg_type == "new_session":
+            settings = deepcopy(state["settings"])
+            service = deepcopy(state["service"])
+            vehicle = deepcopy(state["vehicle"])
+            state.clear()
+            state.update(initial_state())
+            state["settings"], state["service"], state["vehicle"] = settings, service, vehicle
+            state["connections"] = {key: len(value) for key, value in clients.items()}
+            add_event("new_session", "NEW SESSION STARTED", "info")
+            await broadcast_snapshot()
+            return
 
-
-app = FastAPI(title="TGR-WRT Vehicle Status", version="3.1.0")
-app.mount("/static", StaticFiles(directory=PUBLIC), name="static")
-
-
-@app.middleware("http")
-async def security_headers(request, call_next):
-    response = await call_next(request)
-    response.headers["X-Content-Type-Options"] = "nosniff"
-    response.headers["Referrer-Policy"] = "no-referrer"
-    response.headers["Permissions-Policy"] = "geolocation=(self), microphone=(self), accelerometer=(self), gyroscope=(self)"
-    response.headers["Content-Security-Policy"] = (
-        "default-src 'self'; script-src 'self' https://unpkg.com; "
-        "style-src 'self' 'unsafe-inline' https://unpkg.com; "
-        "img-src 'self' data: blob: https://*.tile.openstreetmap.org https://api.maptiler.com; "
-        "connect-src 'self' ws: wss: https://api.maptiler.com; font-src 'self' data:; media-src 'self' blob:"
-    )
-    return response
+    await safe_send(ws, {"type": "error", "message": f"Unsupported message type: {msg_type}"})
 
 
 @app.get("/health")
-async def health() -> dict[str, Any]:
-    return {"ok": True, "version": "3.1.0", "clients": len(STATE.clients), "serverTime": iso_now()}
+async def health() -> JSONResponse:
+    return JSONResponse({"ok": True, "version": APP_VERSION, "connections": state["connections"]})
 
 
 @app.get("/config")
-async def config() -> dict[str, Any]:
-    return {"maptilerKey": os.getenv("MAPTILER_KEY", ""), "version": "3.1.0"}
-
-
-@app.get("/")
-@app.get("/viewer")
-@app.get("/phone")
-@app.get("/tracker")
-async def index() -> FileResponse:
-    return FileResponse(PUBLIC / "index.html", headers={"Cache-Control": "no-store"})
-
-
-@app.get("/state")
-async def state(token: str, role: str = "viewer") -> JSONResponse:
-    if not authorized(role, token):
-        raise HTTPException(status_code=401, detail="Unauthorized")
-    return JSONResponse(STATE.snapshot(), headers={"Cache-Control": "no-store"})
+async def config() -> JSONResponse:
+    return JSONResponse({"version": APP_VERSION, "maptilerKey": MAPTILER_KEY, "mapProvider": "maptiler" if MAPTILER_KEY else "osm"})
 
 
 @app.websocket("/ws")
-async def websocket_endpoint(ws: WebSocket) -> None:
-    role = ws.query_params.get("role", "")
-    token = ws.query_params.get("token", "")
-    if not authorized(role, token):
-        await ws.close(code=4401, reason="Unauthorized")
+async def websocket_endpoint(websocket: WebSocket) -> None:
+    role = websocket.query_params.get("role", "")
+    token = websocket.query_params.get("token", "")
+    expected = TRACKER_TOKEN if role == "tracker" else VIEWER_TOKEN if role == "viewer" else None
+    if expected is None or token != expected:
+        await websocket.close(code=4401, reason="Invalid role or token")
         return
-    await ws.accept()
-    STATE.clients[ws] = role
-    await STATE.send(ws, STATE.snapshot())
-    await STATE.broadcast({"type": "presence", "trackerOnline": any(r == "tracker" for r in STATE.clients.values())})
+    await websocket.accept()
+    clients[role].add(websocket)
+    state["connections"] = {key: len(value) for key, value in clients.items()}
+    await safe_send(websocket, {"type": "hello", "role": role, "version": APP_VERSION})
+    await safe_send(websocket, {"type": "snapshot", "state": public_snapshot()})
+    await broadcast({"type": "connections", "connections": state["connections"]})
     try:
         while True:
-            data = await ws.receive_json()
-            if not isinstance(data, dict):
+            raw = await websocket.receive_text()
+            try:
+                data = json.loads(raw)
+            except json.JSONDecodeError:
+                await safe_send(websocket, {"type": "error", "message": "Invalid JSON"})
                 continue
-            message_type = data.get("type")
-            if role == "tracker":
-                if message_type == "gps":
-                    await STATE.handle_gps(data)
-                elif message_type == "crew_message":
-                    await STATE.crew_message(ws, data)
-                elif message_type == "incident_event":
-                    await STATE.incident_event(data)
-                elif message_type == "sensor_status":
-                    async with STATE.lock:
-                        sensor_name = str(data.get("sensor", ""))
-                        if sensor_name in {"microphone", "motion", "battery"}:
-                            STATE.sensor[sensor_name] = {k: v for k, v in data.items() if k != "type"}
-                    await STATE.broadcast({"type": "sensor_status", "sensor": sensor_name, "value": STATE.sensor.get(sensor_name)}, {"viewer"})
-            elif role == "viewer":
-                if message_type == "acknowledge_message":
-                    message_id = clean_message_id(data.get("messageId"))
-                    async with STATE.lock:
-                        message = STATE.messages.get(message_id)
-                        if message and not message.get("acknowledgedAt"):
-                            message["acknowledgedAt"] = iso_now()
-                            STATE.log_event("acknowledgement", f"Team acknowledged {message['label']}", messageId=message_id)
-                    if message:
-                        await STATE.broadcast({"type": "message_acknowledged", "message": message, "outstanding": STATE.outstanding()})
-                elif message_type == "resolve_message":
-                    message_id = clean_message_id(data.get("messageId"))
-                    async with STATE.lock:
-                        message = STATE.messages.get(message_id)
-                        if message and message.get("messageType") in {"sos", "incident"}:
-                            message["resolvedAt"] = iso_now()
-                            STATE.log_event("resolved", f"Resolved {message['label']}", messageId=message_id)
-                    if message:
-                        await STATE.broadcast({"type": "message_resolved", "message": message, "outstanding": STATE.outstanding()})
-                elif message_type == "request_status":
-                    request_id = clean_message_id(data.get("id")) or secrets.token_urlsafe(10)
-                    request = {"id": request_id, "createdAt": iso_now(), "answeredAt": None}
-                    async with STATE.lock:
-                        STATE.requests[request_id] = request
-                        STATE.requests = OrderedDict(list(STATE.requests.items())[-20:])
-                    await STATE.broadcast({"type": "status_request", "request": request})
-                elif message_type == "delete_incident_marker":
-                    incident_id = clean_message_id(data.get("incidentId"))
-                    async with STATE.lock:
-                        removed = STATE.incidents.pop(incident_id, None)
-                    if removed:
-                        await STATE.broadcast({"type": "incident_marker_deleted", "incidentId": incident_id})
-                elif message_type == "update_settings":
-                    async with STATE.lock:
-                        STATE.settings = merge_settings(STATE.settings, data.get("settings") or {})
-                        settings = STATE.settings
-                    await STATE.broadcast({"type": "settings_updated", "settings": settings, "identity": identity_view(settings)})
-                elif message_type == "set_service":
-                    try:
-                        center = {"lat": float(data["lat"]), "lng": float(data["lng"])}
-                    except (KeyError, TypeError, ValueError):
-                        continue
-                    async with STATE.lock:
-                        STATE.service_center = center
-                        STATE.service_state = "unknown"
-                        STATE.service_pending = None
-                    await STATE.broadcast({"type": "service_updated", "center": center})
-                elif message_type == "clear_service":
-                    async with STATE.lock:
-                        STATE.service_center = None
-                        STATE.service_state = "unknown"
-                        STATE.service_pending = None
-                    await STATE.broadcast({"type": "service_updated", "center": None})
-                elif message_type == "new_session":
-                    async with STATE.lock:
-                        if STATE.route:
-                            STATE.history.append({"startedAt": STATE.session_started, "endedAt": iso_now(), "route": STATE.route})
-                            STATE.history = STATE.history[-10:]
-                        STATE.route = []
-                        STATE.session_started = iso_now()
-                        STATE.log_event("session", "New tracking session")
-                    await STATE.broadcast_snapshot()
+            if not isinstance(data, dict):
+                await safe_send(websocket, {"type": "error", "message": "Message must be an object"})
+                continue
+            await process_message(role, websocket, data)
     except WebSocketDisconnect:
         pass
     finally:
-        STATE.clients.pop(ws, None)
-        await STATE.broadcast({"type": "presence", "trackerOnline": any(r == "tracker" for r in STATE.clients.values())})
+        clients[role].discard(websocket)
+        state["connections"] = {key: len(value) for key, value in clients.items()}
+        await broadcast({"type": "connections", "connections": state["connections"]})
+
+
+app.mount("/", StaticFiles(directory=PUBLIC, html=True), name="public")
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    uvicorn.run("server:app", host="0.0.0.0", port=int(os.getenv("PORT", "10000")), log_level="info")

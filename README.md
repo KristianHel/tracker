@@ -1,77 +1,80 @@
-# TGR-WRT Vehicle Status V3
+# TGR-WRT Vehicle Status V3.1.1
 
-A deployable, browser-only rally vehicle-status prototype. It preserves the working V2 architecture (aiohttp WebSockets, MapTiler/Leaflet, Render, token authentication, reconnecting GPS relay, route synchronization, ZERO/New Session, temporary history and CSV/GPX exports) and adds the agreed V3 crew, service and incident workflow.
+A complete, in-place replacement for the working V3 GitHub/Render application.
+It serves both the team viewer and vehicle-phone interface from one Render web
+service and uses separate tracker and viewer access tokens.
 
-## Included
+## Important: this is the complete package
 
-- Map-focused team-PC view and large-button phone view.
-- Existing MapTiler streets-v4 integration and Finland default extent.
-- 48 px Toyota-mark vehicle marker with GPS heading.
-- PC-defined, semi-transparent green **SERVICE** circle (20 m default diameter), confirmation delay, hysteresis and green arrival/departure notifications.
-- Phone connection/GPS traffic-light bar, 0.4-second hold SOS and CREW OK buttons, last-message delivery state and technical telemetry below.
-- Distinct crew SOS (blinking red) and possible incident (solid red) alerts in the top-left without covering the vehicle; permanent incident pin and Locate Vehicle.
-- Server delivery acknowledgement separate from **TEAM ACKNOWLEDGEMENT**.
-- Separate Team Acknowledge, Mute and Resolve actions; unresolved events remain active. An acknowledged SOS leaves the main alert after 60 seconds but stays in the side list until resolved.
-- Message IDs, client retries and server-side deduplication.
-- Optional Battery Status API, microphone activity (relative dBFS) and DeviceMotion acceleration monitoring.
-- Configurable monitoring thresholds, service geometry and synthesized alarm/info sounds in popups.
-- Temporary in-memory events, sessions and route history. Nothing is written to a database.
+After extracting the ZIP, the application root must contain:
 
-## Brand asset note
+```text
+server.py
+requirements.txt
+render.yaml
+runtime.txt
+Procfile
+public/
+tests/
+README.md
+UPGRADE_FROM_V3.md
+DEPLOYMENT_CHECKLIST.md
+```
 
-The package includes compact local vector TGR-WRT and Toyota-style marker artwork so deployment has no logo CDN dependency. Before operational/public use, replace those files with the current, approved official brand assets supplied by the rights holder if exact brand-standard artwork is required.
+If GitHub shows only `server.py`, `requirements.txt` and four files under
+`public/`, the manual-update bundle (or the wrong staging folder) was used.
+Do not upload the outer extracted folder as a nested repository directory.
+`server.py` must be at the repository root.
 
-## Important safety limits
+## Existing Render service
 
-This is an experimental monitoring aid, **not a replacement for official rally safety, emergency, radio or tracking systems**. Browser sensor availability depends on the phone, Edge version and company policy. A locked/backgrounded browser may suspend GPS, microphone, motion, WebSocket or sound. Microphone values are relative dBFS and are not calibrated dBA. DeviceMotion-based incident detection can produce false positives and false negatives.
+The update does not rename or replace these environment variables:
 
-## Render deployment
+- `TRACKER_TOKEN`
+- `VIEWER_TOKEN`
+- `MAPTILER_KEY`
 
-1. Create a new Git repository and copy this whole folder into it.
-2. Commit and push all files.
-3. In Render, create a **Blueprint** from the repository. `render.yaml` defines the web service, health check and generated secrets.
-4. After the first deployment, open the Render service **Environment** page and copy the generated `TRACKER_TOKEN` and `VIEWER_TOKEN` values.
-5. Open the service URL. Use the tracker token on the rally phone and viewer token on the team PC. Use the same room on both.
-6. Rotate any token that has appeared in a screenshot or chat.
+Keep their current Render values. Do not create a new service and do not apply
+the Blueprint to the working service. The included `render.yaml` is for a clean
+rebuild or disaster recovery.
 
-Existing Render service alternative:
+The server is compatible with the normal V3 start command:
 
-- Build command: `pip install -r requirements.txt`
-- Start command: `python app.py`
-- Health check: `/healthz`
-- Required secrets: `TRACKER_TOKEN`, `VIEWER_TOKEN`
-- Optional values: `HISTORY_LIMIT=5000`, `SESSION_HISTORY_LIMIT=10`, `EVENT_LIMIT=500`, `MAX_ACCURACY_M=75`, `STATIONARY_SPEED_MPS=1.5`, `MAX_PLAUSIBLE_SPEED_MPS=120`
+```text
+python server.py
+```
 
-## Local run
+It also exposes `server:app` for an existing Uvicorn start command.
+
+## Local verification
 
 ```bash
 python -m venv .venv
-. .venv/bin/activate
+. .venv/bin/activate                 # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
-export TRACKER_TOKEN='replace-with-a-long-random-value'
-export VIEWER_TOKEN='replace-with-another-long-random-value'
-python app.py
+python server.py
 ```
 
-Open `http://localhost:3000`. Browser geolocation/microphone permissions generally work on localhost; production must use HTTPS (Render provides it).
+Open `http://localhost:10000`. Development defaults are `viewer` and `tracker`
+only when the matching environment variables are absent. Always set strong
+Render tokens in production.
 
-## Operation
-
-1. On the PC, open **Settings** and configure sounds and monitoring.
-2. Select **Set service**, then click the service centre on the map. The real-world circle diameter defaults to 20 m.
-3. On the phone, keep the page visible. Open its settings and press **Enable microphone and motion sensors** if those features are wanted. Sensor permission requires a crew gesture.
-4. SOS/CREW OK sends after a continuous 0.4-second hold. The phone first shows server delivery, then Team Acknowledgement only after a team operator presses that action.
-5. Acknowledge means “seen”; it does not resolve the event. Mute silences the repeated team alarm. Resolve is the explicit closing action.
-6. Use **ZERO / New session** to move the current route to temporary session history. Export the selected live/history route as CSV or GPX.
-
-## Verification
+Run tests:
 
 ```bash
-python -m py_compile app.py
-python -m unittest -v
-node --check public/launcher.js
-node --check public/tracker.js
-node --check public/viewer.js
+pip install -r requirements-dev.txt
+pytest -q
 ```
 
-The package contains no database or permanent storage. Render restarts erase all server-side routes, service configuration, events and acknowledgements, as agreed for this prototype.
+## Operational notes
+
+- Runtime route, alert and incident state is in memory and resets when Render
+  restarts. Browser preferences remain in local storage.
+- The microphone reports a relative 0-100 activity level, not calibrated dBA.
+  A managed phone or Edge policy can deny microphone/motion access; GPS and
+  crew messaging continue.
+- Browser sensor access needs HTTPS and user permission.
+- Battery is hidden when the browser does not expose the Battery Status API.
+- `MAPTILER_KEY` is returned to the browser because MapTiler raster tiles are
+  requested by the browser. Restrict the key to the deployed hostname in the
+  MapTiler account.

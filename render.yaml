@@ -2,13 +2,15 @@ services:
   - type: web
     name: tgr-wrt-vehicle-status
     runtime: python
+    plan: free
     buildCommand: pip install -r requirements.txt
-    startCommand: uvicorn server:app --host 0.0.0.0 --port $PORT
+    startCommand: python server.py
     healthCheckPath: /health
+    autoDeploy: true
     envVars:
       - key: TRACKER_TOKEN
-        generateValue: true
+        sync: false
       - key: VIEWER_TOKEN
-        generateValue: true
+        sync: false
       - key: MAPTILER_KEY
         sync: false
