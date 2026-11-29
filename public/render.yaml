@@ -1,0 +1,18 @@
+services:
+  - type: web
+    name: tgr-wrt-vehicle-status
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: python server.py
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.7
+      - key: TRACKER_TOKEN
+        generateValue: true
+      - key: VIEWER_TOKEN
+        generateValue: true
+      - key: MAPTILER_KEY
+        sync: false
