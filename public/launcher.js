@@ -21,7 +21,8 @@
 
     const page = role === 'tracker' ? 'track.html' : 'view.html';
 
-    location.href = `/${page}#room=${encodeURIComponent(room)}&token=${encodeURIComponent(token)}`;
+    window.location.href =
+      `/${page}#room=${encodeURIComponent(room)}&token=${encodeURIComponent(token)}`;
   }
 
   document.getElementById('open-tracker')
