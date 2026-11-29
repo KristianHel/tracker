@@ -3,66 +3,34 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>Rally Live Tracker</title>
+  <meta name="theme-color" content="#0b0d10">
+  <title>TGR-WRT Vehicle Status V3</title>
   <link rel="stylesheet" href="/styles.css">
   <script src="/launcher.js" defer></script>
 </head>
-
 <body class="landing-page">
   <main class="landing card">
-
-    <p class="eyebrow">RALLY LIVE TRACKER V2</p>
+    <div class="brand brand-large"><img src="/tgr-wrt-wordmark.svg" alt="TGR-WRT"><span>VEHICLE STATUS <b>V3</b></span></div>
     <h1>Choose a device</h1>
-
-    <p class="muted">
-      Use the same room on the phone and PC.
-      Tokens are configured in Render.
-    </p>
-
+    <p class="muted">Use the same room on the rally phone and team PC. Tokens are configured as secret environment variables in Render.</p>
     <section class="launch-grid">
-
       <form id="tracker-form" class="launch-card">
-        <h2>Phone tracker</h2>
-        <p>Send this phone's GPS position.</p>
-
-        <label>
-          Room
-          <input name="room" value="rally" required>
-        </label>
-
-        <label>
-          Tracker token
-          <input name="token" type="password" required autocomplete="off">
-        </label>
-
-        <button class="primary" type="submit">
-          Open tracker
-        </button>
+        <p class="eyebrow">RALLY PHONE</p><h2>Vehicle data source</h2>
+        <p>Send GPS and supported phone telemetry. Includes SOS and CREW OK.</p>
+        <label>Room<input name="room" value="rally" required maxlength="64" autocomplete="organization"></label>
+        <label>Tracker token<input name="token" type="password" required autocomplete="current-password"></label>
+        <button class="primary" type="submit">Open vehicle phone</button>
       </form>
-
       <form id="viewer-form" class="launch-card">
-        <h2>PC live map</h2>
-        <p>View the live route and session history.</p>
-
-        <label>
-          Room
-          <input name="room" value="rally" required>
-        </label>
-
-        <label>
-          Viewer token
-          <input name="token" type="password" required autocomplete="off">
-        </label>
-
-        <button class="primary" type="submit">
-          Open live map
-        </button>
+        <p class="eyebrow">TEAM PC</p><h2>Live operations map</h2>
+        <p>View the route, alerts, service area and temporary session history.</p>
+        <label>Room<input name="room" value="rally" required maxlength="64" autocomplete="organization"></label>
+        <label>Viewer token<input name="token" type="password" required autocomplete="current-password"></label>
+        <button class="primary" type="submit">Open live map</button>
       </form>
-
     </section>
-
     <p id="launch-error" class="error" role="alert"></p>
-
+    <p class="prototype-note">Experimental monitoring aid only — not a replacement for official rally safety or emergency communications.</p>
   </main>
 </body>
 </html>
