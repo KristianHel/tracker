@@ -1,357 +1,133 @@
 'use strict';
 (() => {
   const $ = (id) => document.getElementById(id);
-  const auth = readAuth('viewer');
-  const ui = {
-    serverDot: $('server-dot'), serverStatus: $('server-status'), trackerDot: $('tracker-dot'), trackerStatus: $('tracker-status'), gpsDot: $('gps-dot'), gpsStatus: $('gps-status'),
-    liveState: $('live-state'), vehicleIdBadge: $('vehicle-id-badge'), speed: $('speed'), coordinates: $('coordinates'), heading: $('heading'), accuracy: $('accuracy'), lastUpdate: $('last-update'), battery: $('battery'), noise: $('noise'), acceleration: $('acceleration'), serviceState: $('service-state'),
-    primaryAlerts: $('primary-alerts'), toasts: $('toast-stack'), activeEvents: $('active-events'), eventLog: $('event-log'),
-    duration: $('duration'), distance: $('distance'), maxSpeed: $('max-speed'), trailPoints: $('trail-points'), follow: $('follow-car'),
-    liveTab: $('live-tab'), historyTab: $('history-tab'), eventsTab: $('events-tab'), livePanel: $('live-panel'), historyPanel: $('history-panel'), eventsPanel: $('events-panel'), sessionList: $('session-list'),
-    locate: $('locate-vehicle'), fit: $('fit-route'), setService: $('set-service'), cancelPick: $('cancel-map-pick'), pickNote: $('map-pick-note'), requestStatus: $('request-status'), newSession: $('new-session'), exportGpx: $('export-gpx'), exportCsv: $('export-csv'),
-    settingsOpen: $('settings-open'), settings: $('settings-dialog'), settingsForm: $('settings-form'), serviceDiameter: $('service-diameter'), serviceConfirm: $('service-confirm'), serviceHysteresis: $('service-hysteresis'), repositionService: $('reposition-service'), clearService: $('clear-service'),
-    vehiclePreset: $('vehicle-preset'), vehicleCustom: $('vehicle-custom'), vehiclePreview: $('vehicle-preview'),
-    noiseEnabled: $('noise-enabled'), noiseThreshold: $('noise-threshold'), noiseDuration: $('noise-duration'), incidentEnabled: $('incident-enabled'), incidentThreshold: $('incident-threshold'), incidentCooldown: $('incident-cooldown'), alarmPattern: $('alarm-pattern'), infoPattern: $('info-pattern'), soundVolume: $('sound-volume'), testSound: $('test-sound')
-  };
+  const hash = new URLSearchParams(location.hash.slice(1));
+  const auth = {room: hash.get('room') || '', token: hash.get('token') || ''};
+  if (!auth.room || !auth.token) { location.replace('/'); return; }
+  history.replaceState(null, '', location.pathname + location.search);
 
-  if (!auth.token) {
-    ui.serverStatus.textContent = 'MISSING VIEWER TOKEN';
-    return;
-  }
+  const ui = {};
+  ['server-dot','server-status','tracker-dot','tracker-status','gps-dot','gps-status','live-state','speed','coordinates','heading','accuracy','last-update','last-known','stationary','battery','noise','acceleration','service-state','active-count','active-events','session-list','event-log','duration','max-speed','trail-points','trip-distance','session-distance','today-distance','total-distance','session-name','vehicle-id','primary-alerts','toast-stack','follow-car','settings-dialog','settings-form','settings-open','stages-dialog','stages-open','stage-list','stage-file','stage-import','stage-import-status','stage-preview-dialog','stage-preview-form','stage-preview-list','new-session-dialog','new-session-form','new-session-name','mileage-dialog','mileage-records','report-totals','system-check-dialog','system-check-list','stop-car-status','service-diameter','service-confirm','service-hysteresis','noise-enabled','noise-threshold','noise-duration','incident-enabled','incident-threshold','incident-cooldown','alarm-pattern','info-pattern','sound-volume','vehicle-preset','vehicle-initials','map-pick-note'].forEach(id => ui[id.replaceAll('-','_')] = $(id));
 
-  function readAuth(role) {
-    const fragment = new URLSearchParams(location.hash.slice(1));
-    const key = `tgr-v3-auth-${role}`;
-    let room = fragment.get('room'); let token = fragment.get('token');
-    if (room && token) {
-      sessionStorage.setItem(key, JSON.stringify({room, token}));
-      history.replaceState(null, '', location.pathname);
-    } else {
-      try { const saved = JSON.parse(sessionStorage.getItem(key) || '{}'); room = saved.room; token = saved.token; } catch { room = null; token = null; }
-    }
-    return {room: room || 'rally', token: token || ''};
-  }
+  const state = {ws:null,retry:0,server:false,tracker:false,lastGps:null,lastPoint:null,lastMovingMs:null,session:null,sessions:[],events:new Map(),points:new Map(),viewPoints:new Map(),monitoring:{},service:{},service_inside:null,identity:{preset:'EE',initials:'EE',color:'#e31937'},stages:[],selectedStageId:null,stopCar:null,mileage:{records:[]},pickService:false,stagePreview:null,replaceStageId:null,restored:false,sound:{alarm:'urgent',info:'chime',volume:.7}};
+  const map = L.map('map',{zoomControl:true}).setView([61.5,24.5],6);
+  L.tileLayer('https://api.maptiler.com/maps/streets-v4/{z}/{x}/{y}.png?key=PdeJFW1phMm1i9IbMmXK',{maxZoom:20,attribution:'&copy; MapTiler &copy; OpenStreetMap contributors'}).addTo(map);
+  const routeLine = L.polyline([],{color:'#df1835',weight:3,opacity:.8}).addTo(map);
+  let vehicleMarker=null,serviceCircle=null,serviceLabel=null;
+  const incidentMarkers=new Map(),stageLayers=new Map();
+  let audioCtx=null,alarmTimer=null;
 
-  const map = L.map('map', {zoomControl: true, preferCanvas: true}).setView([62, 26], 6);
-  L.tileLayer('https://api.maptiler.com/maps/streets-v4/{z}/{x}/{y}.png?key=PdeJFW1phMm1i9IbMmXK', {
-    tileSize: 512, zoomOffset: -1, maxZoom: 19, referrerPolicy: 'strict-origin-when-cross-origin',
-    attribution: '&copy; MapTiler &copy; OpenStreetMap contributors'
-  }).addTo(map);
-  const route = L.polyline([], {color: '#e31937', weight: 4, opacity: .92}).addTo(map);
-  const incidentLayer = L.layerGroup().addTo(map);
+  function send(payload){ if(state.ws?.readyState===WebSocket.OPEN) state.ws.send(JSON.stringify(payload)); }
+  function wsUrl(){ return `${location.protocol==='https:'?'wss':'ws'}://${location.host}/ws`; }
+  function connect(){
+    state.ws=new WebSocket(wsUrl());
+    state.ws.addEventListener('open',()=>state.ws.send(JSON.stringify({type:'auth',role:'viewer',room:auth.room,token:auth.token})));
+    state.ws.addEventListener('message',e=>{let d;try{d=JSON.parse(e.data)}catch{return}handle(d)});
+    state.ws.addEventListener('close',()=>{state.server=false;renderSignals();setTimeout(connect,Math.min(15000,1000*2**Math.min(state.retry++,4)))});
+    state.ws.addEventListener('error',()=>state.ws.close());
+  }
+  function handle(d){
+    if(d.type==='auth_ok'){state.server=true;state.retry=0;renderSignals();send({type:'sync_request',session_id:state.session?.id||null,after_seq:lastSeq()});}
+    else if(d.type==='room_state'){applyRoom(d)}
+    else if(d.type==='sync_begin'){if(d.session?.id!==state.session?.id)state.points.clear();state.session=d.session}
+    else if(d.type==='sync_points'){d.points?.forEach(addPoint)}
+    else if(d.type==='sync_end'){state.session=d.session;renderRoute();renderMetrics()}
+    else if(d.type==='position'){state.session=d.session;state.lastGps=d.last_gps_received_ms;addPoint(d.point);applyMileage(d.mileage);renderLive(d.point);renderRoute();renderMetrics()}
+    else if(d.type==='telemetry'){state.session=d.session;state.lastGps=d.last_gps_received_ms;applyMileage(d.mileage);renderTelemetry(d);renderMetrics()}
+    else if(d.type==='tracker_status'){state.tracker=!!d.online;renderSignals()}
+    else if(d.type==='session_started'){applyRoom(d);state.points.clear();renderRoute();toast(`Session started: ${state.session?.name||''}`)}
+    else if(d.type==='session_begin'){state.viewPoints.clear()}
+    else if(d.type==='session_points'){d.points?.forEach(p=>state.viewPoints.set(p.seq,p))}
+    else if(d.type==='session_end'){renderHistoryRoute(d.session)}
+    else if(d.type==='event_created'){state.events.set(d.event.id,d.event);eventArrived(d.event);renderEvents()}
+    else if(d.type==='event_updated'){state.events.set(d.event.id,d.event);renderEvents();renderIncidentMarkers()}
+    else if(d.type==='monitoring_updated'){state.monitoring=d.monitoring}
+    else if(d.type==='service_updated'){state.service=d.service;state.service_inside=d.service_inside;renderService();ui.settings_dialog.close()}
+    else if(d.type==='identity_updated'){state.identity=d.identity;renderIdentity();renderVehicle()}
+    else if(d.type==='stages_updated'){state.stages=d.stages||[];state.selectedStageId=d.selected_stage_id;renderStages();renderStageList()}
+    else if(d.type==='stop_car_updated'){state.stopCar=d.stop_car;renderStopCar()}
+    else if(d.type==='mileage_updated'){applyMileage(d.mileage);renderMetrics();renderMileageReport()}
+    else if(d.type==='error')toast(d.message||'Server error',true);
+  }
+  function applyRoom(d){
+    state.session=d.session;state.sessions=d.sessions||[];state.lastGps=d.last_gps_received_ms;state.tracker=!!d.tracker_online;state.monitoring=d.monitoring||{};state.service=d.service||{};state.service_inside=d.service_inside;state.identity=d.identity||state.identity;state.stages=d.stages||[];state.selectedStageId=d.selected_stage_id;state.stopCar=d.stop_car;state.events=new Map((d.events||[]).map(e=>[e.id,e]));applyMileage(d.mileage);renderSignals();renderService();renderIdentity();renderStages();renderStageList();renderStopCar();renderEvents();renderSessions();renderMetrics();maybeRestoreMileage();
+  }
+  function lastSeq(){return Math.max(0,...state.points.keys())}
+  function addPoint(p){if(p?.seq)state.points.set(p.seq,p);state.lastPoint=p;state.lastGps=p?.received_ms||state.lastGps;if((p?.speed_mps||0)>=1.5)state.lastMovingMs=p.received_ms;}
+  function sortedPoints(source=state.points){return [...source.values()].sort((a,b)=>a.seq-b.seq)}
+  function renderRoute(){const pts=sortedPoints();routeLine.setLatLngs(pts.map(p=>[p.lat,p.lon]));if(pts.length){state.lastPoint=pts.at(-1);renderLive(state.lastPoint);if(ui.follow_car.checked)map.panTo([state.lastPoint.lat,state.lastPoint.lon],{animate:false})}}
+  function renderHistoryRoute(session){routeLine.setLatLngs(sortedPoints(state.viewPoints).map(p=>[p.lat,p.lon]));fitLatLngs(routeLine.getLatLngs());toast(`Viewing ${session?.name||'history session'}`)}
+  function renderLive(p){if(!p)return;state.lastPoint=p;ui.speed.textContent=p.speed_mps==null?'—':(p.speed_mps*3.6).toFixed(1);ui.coordinates.textContent=`${p.lat.toFixed(5)}, ${p.lon.toFixed(5)}`;ui.heading.textContent=p.heading==null?'—':`${Math.round(p.heading)}°`;ui.accuracy.textContent=`${p.accuracy.toFixed(1)} m`;ui.battery.textContent=p.battery_pct==null?'Unsupported':`${Math.round(p.battery_pct)}%`;ui.noise.textContent=p.noise_dbfs==null?'—':`${p.noise_dbfs.toFixed(0)} dBFS`;ui.acceleration.textContent=p.accel_g==null?'—':`${p.accel_g.toFixed(2)} g`;ui.last_known.textContent=new Date(p.received_ms).toLocaleTimeString();renderVehicle();renderSignals()}
+  function renderTelemetry(d){if(d.speed_mps!=null)ui.speed.textContent=(d.speed_mps*3.6).toFixed(1);if(d.accuracy!=null)ui.accuracy.textContent=`${d.accuracy.toFixed(1)} m`;if(d.battery_pct!=null)ui.battery.textContent=`${Math.round(d.battery_pct)}%`;if(d.noise_dbfs!=null)ui.noise.textContent=`${d.noise_dbfs.toFixed(0)} dBFS`;if(d.accel_g!=null)ui.acceleration.textContent=`${d.accel_g.toFixed(2)} g`;renderSignals()}
+  function renderVehicle(){const p=state.lastPoint;if(!p)return;const incident=[...state.events.values()].some(e=>['crew_sos','possible_incident'].includes(e.kind)&&!e.resolved_ms);const heading=p.heading||0;const icon=L.divIcon({className:'',iconSize:[44,44],iconAnchor:[22,22],html:`<div class="vehicle-badge${incident?' incident':''}" style="background:${escapeAttr(state.identity.color||'#e31937')}"><i class="heading-arrow" style="transform:rotate(${heading}deg)"></i>${esc(state.identity.initials||'EE')}</div>`});if(!vehicleMarker)vehicleMarker=L.marker([p.lat,p.lon],{icon,zIndexOffset:1000}).addTo(map);else{vehicleMarker.setLatLng([p.lat,p.lon]);vehicleMarker.setIcon(icon)}if(!vehicleMarker.getIcon||vehicleMarker.options.icon!==icon)vehicleMarker.setIcon(icon)}
+  function renderSignals(){const age=state.lastGps?Date.now()-state.lastGps:Infinity;setSignal('server',state.server,'SERVER LIVE','OFFLINE');setSignal('tracker',state.tracker,'PHONE ONLINE','PHONE OFFLINE');const gps=age<15000;ui.gps_dot.className=`signal-light ${gps?'green':age<60000?'amber':'red'}`;ui.gps_status.textContent=gps?'GPS LIVE':age<60000?'GPS DELAYED':'GPS STALE';ui.last_update.textContent=isFinite(age)?ago(age):'—';ui.live_state.textContent=!state.tracker?'Phone offline':gps?'Vehicle tracked':'Last known position';ui.stationary.textContent=stationaryText();}
+  function setSignal(prefix,on,yes,no){ui[`${prefix}_dot`].className=`signal-light ${on?'green':'red'}`;ui[`${prefix}_status`].textContent=on?yes:no}
+  function stationaryText(){if(!state.lastPoint||state.service_inside)return state.service_inside?'In service':'—';if((state.lastPoint.speed_mps||0)>=1.5)return'Moving';return duration(Date.now()-(state.lastMovingMs||state.lastPoint.received_ms))}
 
-  const state = {
-    ws: null, reconnectTimer: null, reconnectAttempt: 0, heartbeatTimer: null, authenticated: false, trackerOnline: false,
-    currentSessionId: null, selectedSessionId: null, mode: 'live', sessions: [], currentPoints: new Map(), historyPoints: new Map(), currentSummary: null, selectedSummary: null,
-    latest: null, lastGpsMs: null, events: new Map(), monitoring: {}, service: {}, serviceInside: null, serviceCircle: null, vehicleMarker: null,
-    vehicleIdentity: {preset:'EE', initials:'EE', color:'#e21d2f'},
-    mapPickService: false, fittedOnce: false, soundTimer: null, audio: null,
-    sound: loadSoundSettings()
-  };
+  function renderService(){if(serviceCircle){map.removeLayer(serviceCircle);serviceCircle=null}if(serviceLabel){map.removeLayer(serviceLabel);serviceLabel=null}const s=state.service;if(s?.lat==null){ui.service_state.textContent='Not defined';return}serviceCircle=L.circle([s.lat,s.lon],{radius:s.diameter_m/2,color:'#29934f',fillColor:'#56bd72',fillOpacity:.2,weight:2}).addTo(map);serviceLabel=L.marker([s.lat,s.lon],{interactive:false,icon:L.divIcon({className:'service-label',html:'SERVICE',iconSize:[60,18],iconAnchor:[30,-8]})}).addTo(map);ui.service_state.textContent=state.service_inside===true?'Inside':state.service_inside===false?'Outside':'Defined'}
+  function beginServicePick(){state.pickService=true;ui.map_pick_note.classList.remove('hidden');ui.settings_dialog.close();map.getContainer().style.cursor='crosshair'}
+  function cancelServicePick(){state.pickService=false;ui.map_pick_note.classList.add('hidden');map.getContainer().style.cursor=''}
+  map.on('click',e=>{if(!state.pickService)return;send({type:'service_update',service:{lat:e.latlng.lat,lon:e.latlng.lng,diameter_m:+ui.service_diameter.value,confirm_seconds:+ui.service_confirm.value,hysteresis_m:+ui.service_hysteresis.value}});cancelServicePick()});
 
-  function loadSoundSettings() {
-    try { return {...{alarm: 'urgent', info: 'chime', volume: .7}, ...JSON.parse(localStorage.getItem('tgr-v3-sound') || '{}')}; }
-    catch { return {alarm: 'urgent', info: 'chime', volume: .7}; }
+  function renderIdentity(){ui.vehicle_id.textContent=state.identity.initials||'EE';ui.vehicle_preset.value=state.identity.preset||'EE';ui.vehicle_initials.value=state.identity.initials||'EE'}
+  function renderStages(){for(const layer of stageLayers.values())layer.remove();stageLayers.clear();for(const s of state.stages){if(!s.visible)continue;const group=L.layerGroup().addTo(map);L.polyline(s.coords,{color:'#2076db',weight:s.id===state.selectedStageId?6:4,opacity:.72}).addTo(group);const start=L.divIcon({className:'',html:'<div class="stage-start">S</div>',iconSize:[28,28],iconAnchor:[14,14]});const finish=L.divIcon({className:'',html:'<div class="stage-finish">F</div>',iconSize:[28,28],iconAnchor:[14,14]});L.marker(s.coords[0],{icon:start}).bindTooltip(`${esc(s.name)} START`).addTo(group);L.marker(s.coords.at(-1),{icon:finish}).bindTooltip(`${esc(s.name)} FINISH`).addTo(group);stageLayers.set(s.id,group)}}
+  function renderStageList(){if(!state.stages.length){ui.stage_list.innerHTML='<p class="empty">No stages imported.</p>';return}ui.stage_list.innerHTML=state.stages.map(s=>`<article class="stage-row ${s.id===state.selectedStageId?'selected':''}" data-stage="${s.id}"><div><input class="stage-name" value="${escapeAttr(s.name)}" maxlength="80"><div class="stage-meta">${esc(s.filename)} · ${(s.length_m/1000).toFixed(2)} km · ${s.coords.length} points</div><div class="proximity-row"><label><input class="start-on" type="checkbox" ${s.start_enabled?'checked':''}> START</label><input class="start-m" type="number" min="10" max="10000" value="${s.start_distance_m}"><label><input class="finish-on" type="checkbox" ${s.finish_enabled?'checked':''}> FINISH</label><input class="finish-m" type="number" min="10" max="10000" value="${s.finish_distance_m}"><button type="button" data-stage-action="save-proximity">Save</button></div></div><div class="stage-controls"><button type="button" data-stage-action="select">Select</button><button type="button" data-stage-action="zoom">Zoom</button><button type="button" data-stage-action="toggle">${s.visible?'Hide':'Show'}</button><button type="button" data-stage-action="reimport">Reimport</button><button type="button" data-stage-action="rename">Rename</button><button type="button" data-stage-action="remove" class="danger-ghost">Remove</button></div></article>`).join('');
+    ui.stage_list.querySelectorAll('[data-stage-action]').forEach(b=>b.addEventListener('click',()=>stageAction(b.closest('[data-stage]').dataset.stage,b.dataset.stageAction,b.closest('[data-stage]'))));
   }
-  function saveSoundSettings() { localStorage.setItem('tgr-v3-sound', JSON.stringify(state.sound)); }
-  function wsUrl() { return `${location.protocol === 'https:' ? 'wss:' : 'ws:'}//${location.host}/ws`; }
-  function isOpen() { return state.ws && state.ws.readyState === WebSocket.OPEN && state.authenticated; }
-  function send(payload) { if (!isOpen()) return false; try { state.ws.send(JSON.stringify(payload)); return true; } catch { return false; } }
-  function setLight(node, color) { node.className = `signal-light ${color}`; }
-  function connect() {
-    clearTimeout(state.reconnectTimer); setLight(ui.serverDot, 'amber'); ui.serverStatus.textContent = 'CONNECTING';
-    const ws = new WebSocket(wsUrl()); state.ws = ws;
-    ws.addEventListener('open', () => ws.send(JSON.stringify({type: 'auth', role: 'viewer', room: auth.room, token: auth.token})));
-    ws.addEventListener('message', (event) => { let data; try { data = JSON.parse(event.data); } catch { return; } handleMessage(data); });
-    ws.addEventListener('close', (event) => {
-      state.authenticated = false; clearInterval(state.heartbeatTimer); setLight(ui.serverDot, 'red');
-      ui.serverStatus.textContent = event.code === 4003 ? 'AUTH FAILED' : 'OFFLINE'; scheduleReconnect(); refreshSignals();
-    });
-    ws.addEventListener('error', () => ws.close());
-  }
-  function scheduleReconnect() {
-    const delay = Math.min(30000, 1000 * (2 ** Math.min(state.reconnectAttempt++, 5))) + Math.random() * 500;
-    clearTimeout(state.reconnectTimer); state.reconnectTimer = setTimeout(connect, delay);
-  }
-  function handleMessage(data) {
-    if (data.type === 'auth_ok') {
-      state.authenticated = true; state.reconnectAttempt = 0; setLight(ui.serverDot, 'green'); ui.serverStatus.textContent = 'SERVER LIVE';
-      clearInterval(state.heartbeatTimer); state.heartbeatTimer = setInterval(() => send({type: 'heartbeat', client_time_ms: Date.now()}), 10000);
-      const lastSeq = Math.max(0, ...state.currentPoints.keys());
-      send({type: 'sync_request', session_id: state.currentSessionId, after_seq: lastSeq});
-    } else if (data.type === 'room_state') {
-      applyRoomState(data);
-    } else if (data.type === 'sync_begin') {
-      if (data.truncated || data.session.id !== state.currentSessionId) state.currentPoints.clear();
-      state.currentSessionId = data.session.id; state.currentSummary = data.session;
-    } else if (data.type === 'sync_points') {
-      data.points.forEach((point) => state.currentPoints.set(point.seq, point));
-    } else if (data.type === 'sync_end') {
-      state.currentSummary = data.session; if (state.mode === 'live') refreshRoute(); refreshSessionUi();
-    } else if (data.type === 'position') {
-      if (data.session_id !== state.currentSessionId) { state.currentSessionId = data.session_id; state.currentPoints.clear(); }
-      state.currentPoints.set(data.point.seq, data.point); state.latest = data.point; state.lastGpsMs = data.last_gps_received_ms; state.currentSummary = data.session;
-      updateTelemetry(data.point); if (state.mode === 'live') { route.addLatLng([data.point.lat, data.point.lon]); updateVehicle(data.point); if (ui.follow.checked) panVehicleSafely(data.point); }
-      refreshSessionUi(); refreshSignals();
-    } else if (data.type === 'telemetry') {
-      state.lastGpsMs = data.last_gps_received_ms; state.currentSummary = data.session || state.currentSummary; updateTelemetry(data); refreshSessionUi(); refreshSignals();
-    } else if (data.type === 'tracker_status') {
-      state.trackerOnline = data.online; refreshSignals();
-    } else if (data.type === 'session_started') {
-      state.currentPoints.clear(); state.currentSessionId = data.session.id; state.currentSummary = data.session; state.sessions = data.sessions || []; state.latest = null; state.lastGpsMs = null; state.vehicleIdentity = data.vehicle_identity || state.vehicleIdentity;
-      state.events.clear(); route.setLatLngs([]); incidentLayer.clearLayers(); ui.primaryAlerts.innerHTML = ''; ui.toasts.innerHTML = ''; stopAlarm();
-      if (state.vehicleMarker) map.removeLayer(state.vehicleMarker); state.vehicleMarker = null; renderVehicleIdentity(); refreshEvents(); refreshSessionUi(); refreshSessions();
-    } else if (data.type === 'session_begin') {
-      state.historyPoints.clear(); state.selectedSessionId = data.session.id; state.selectedSummary = data.session;
-    } else if (data.type === 'session_points') {
-      data.points.forEach((point) => state.historyPoints.set(point.seq, point));
-    } else if (data.type === 'session_end') {
-      state.selectedSummary = data.session; state.mode = 'history'; refreshRoute(); refreshSessionUi();
-    } else if (data.type === 'event_created') {
-      upsertEvent(data.event, true);
-    } else if (data.type === 'event_updated') {
-      upsertEvent(data.event, false);
-    } else if (data.type === 'monitoring_updated') {
-      state.monitoring = data.monitoring || {}; populateSettings();
-    } else if (data.type === 'service_updated') {
-      state.service = data.service || {}; state.serviceInside = data.service_inside; renderService(); populateSettings();
-    } else if (data.type === 'vehicle_identity_updated') {
-      state.vehicleIdentity = data.vehicle_identity || state.vehicleIdentity; renderVehicleIdentity(); updateVehicle(state.latest); populateSettings();
-    } else if (data.type === 'error') {
-      showToast(data.message || 'Server error', 'danger');
-    }
-  }
+  function stageAction(id,action,row){const s=state.stages.find(x=>x.id===id);if(!s)return;if(action==='zoom')fitLatLngs(s.coords);else if(action==='reimport'){state.replaceStageId=id;ui.stage_file.click()}else if(action==='remove'){if(confirm(`Remove ${s.name}?`))send({type:'stage_action',stage_id:id,action:'remove'})}else if(action==='toggle')send({type:'stage_action',stage_id:id,action:'visibility',visible:!s.visible});else if(action==='select')send({type:'stage_action',stage_id:id,action:'select'});else if(action==='rename')send({type:'stage_action',stage_id:id,action:'rename',name:row.querySelector('.stage-name').value});else if(action==='save-proximity')send({type:'stage_action',stage_id:id,action:'proximity',start_enabled:row.querySelector('.start-on').checked,start_distance_m:+row.querySelector('.start-m').value,finish_enabled:row.querySelector('.finish-on').checked,finish_distance_m:+row.querySelector('.finish-m').value})}
+  async function previewStage(file){ui.stage_import_status.textContent=`Reading ${file.name}…`;const fd=new FormData();fd.append('file',file);try{const res=await fetch(`/api/stages/preview?room=${encodeURIComponent(auth.room)}`,{method:'POST',headers:{'X-Viewer-Token':auth.token},body:fd});if(!res.ok)throw new Error(await res.text());state.stagePreview=await res.json();ui.stage_preview_list.innerHTML=state.stagePreview.candidates.map((c,i)=>`<label class="preview-item"><input type="checkbox" data-candidate="${i}" checked><span><b>${esc(c.name)}</b><small class="muted">${c.point_count} points</small></span><b>${(c.length_m/1000).toFixed(2)} km</b></label>`).join('');ui.stage_preview_dialog.showModal();ui.stage_import_status.textContent=`${state.stagePreview.candidates.length} route(s) found`}catch(err){toast(String(err.message||err),true);ui.stage_import_status.textContent='Import failed'}}
 
-  function applyRoomState(data) {
-    state.currentSessionId = data.session?.id || state.currentSessionId; state.currentSummary = data.session || state.currentSummary; state.sessions = data.sessions || [];
-    state.trackerOnline = Boolean(data.tracker_online); state.lastGpsMs = data.last_gps_received_ms; state.latest = data.latest || state.latest;
-    state.monitoring = data.monitoring || state.monitoring; state.service = data.service || state.service; state.serviceInside = data.service_inside; state.vehicleIdentity = data.vehicle_identity || state.vehicleIdentity;
-    state.events.clear(); (data.events || []).forEach((event) => state.events.set(event.id, event));
-    if (state.latest) { updateTelemetry(state.latest); updateVehicle(state.latest); }
-    renderService(); renderVehicleIdentity(); refreshSignals(); refreshSessions(); refreshEvents(); populateSettings();
-  }
+  function eventArrived(e){if(e.kind.startsWith('stage_')){toast(e.detail||'Stage proximity');playInfo()}else if(e.kind==='crew_ok'){playInfo();toast('CREW OK received')}else if(['crew_sos','possible_incident'].includes(e.kind)){playAlarm();toast(e.kind==='crew_sos'?'CREW SOS':'Possible incident',true)}}
+  function activeEvents(){return [...state.events.values()].filter(e=>!e.resolved_ms&&(['crew_sos','crew_ok','possible_incident'].includes(e.kind)||(!e.acknowledged_ms&&e.kind==='status_request'))).sort((a,b)=>b.created_ms-a.created_ms)}
+  function renderEvents(){const active=activeEvents();ui.active_count.textContent=active.length;ui.active_events.innerHTML=active.length?active.map(eventCard).join(''):'<p class="empty">No active alerts.</p>';ui.event_log.innerHTML=[...state.events.values()].sort((a,b)=>b.created_ms-a.created_ms).map(e=>`<div class="list-row"><b>${labelEvent(e.kind)}</b> · ${new Date(e.created_ms).toLocaleString()}<br><span class="muted">${e.detail||e.source}${e.acknowledged_ms?' · acknowledged':''}${e.resolved_ms?' · resolved':''}</span></div>`).join('')||'<p class="empty">No events.</p>';ui.active_events.querySelectorAll('[data-action]').forEach(b=>b.addEventListener('click',()=>send({type:'event_action',event_id:b.dataset.event,action:b.dataset.action})));ui.active_events.querySelectorAll('[data-locate]').forEach(b=>b.addEventListener('click',()=>locateEvent(state.events.get(b.dataset.locate))));renderIncidentMarkers();renderVehicle()}
+  function eventCard(e){const cls=e.kind==='crew_sos'?'sos':e.kind==='crew_ok'?'ok':'incident';return `<article class="event-card ${cls}"><header><span>${labelEvent(e.kind)}</span><time>${new Date(e.created_ms).toLocaleTimeString()}</time></header><div>${esc(e.detail||e.source)}</div><div class="event-actions">${!e.acknowledged_ms?`<button data-event="${e.id}" data-action="acknowledge">Team acknowledge</button>`:''}${e.lat!=null?`<button data-locate="${e.id}">Locate</button><button data-event="${e.id}" data-action="delete_marker">Delete marker</button>`:''}<button data-event="${e.id}" data-action="resolve">Resolve</button></div></article>`}
+  function renderIncidentMarkers(){for(const m of incidentMarkers.values())m.remove();incidentMarkers.clear();for(const e of state.events.values()){if(e.lat==null||!['crew_sos','possible_incident'].includes(e.kind))continue;const icon=L.divIcon({className:'',html:'<div class="incident-pin"><i></i></div>',iconSize:[22,22],iconAnchor:[11,20]});const m=L.marker([e.lat,e.lon],{icon}).bindPopup(`<b>${labelEvent(e.kind)}</b><br>${new Date(e.created_ms).toLocaleString()}<br>${e.lat.toFixed(5)}, ${e.lon.toFixed(5)}`).addTo(map);incidentMarkers.set(e.id,m)}}
+  function locateEvent(e){if(e?.lat!=null)map.setView([e.lat,e.lon],17)}
 
-  function sortedPoints(pointMap) { return [...pointMap.values()].sort((a, b) => a.seq - b.seq); }
-  function activePointMap() { return state.mode === 'history' ? state.historyPoints : state.currentPoints; }
-  function refreshRoute() {
-    const points = sortedPoints(activePointMap()); route.setLatLngs(points.map((p) => [p.lat, p.lon]));
-    if (points.length) { updateVehicle(points.at(-1)); fitPoints(points); }
-    ui.trailPoints.textContent = String(points.length);
-  }
-  function updateVehicle(point) {
-    if (!Number.isFinite(point?.lat) || !Number.isFinite(point?.lon)) return;
-    const heading = Number.isFinite(point.heading) ? point.heading : 0;
-    const hasIncident = [...state.events.values()].some((e) => !e.resolved_ms && (e.kind === 'crew_sos' || e.kind === 'possible_incident'));
-    const identity = state.vehicleIdentity || {initials:'EE',color:'#e21d2f'};
-    const initials = escapeHtml(identity.initials || 'EE'); const color = /^#[0-9a-f]{6}$/i.test(identity.color || '') ? identity.color : '#6f7782';
-    const icon = L.divIcon({className: '', iconSize: [48, 48], iconAnchor: [24, 24], html: `<div class="vehicle-marker${hasIncident ? ' incident' : ''}" style="--vehicle-color:${color}"><span>${initials}</span><i class="heading-arrow" style="transform:rotate(${heading}deg)"></i></div>`});
-    if (!state.vehicleMarker) state.vehicleMarker = L.marker([point.lat, point.lon], {icon, zIndexOffset: 1000}).addTo(map);
-    else state.vehicleMarker.setLatLng([point.lat, point.lon]).setIcon(icon);
-  }
-  function panVehicleSafely(point) {
-    if (!Number.isFinite(point?.lat)) return;
-    const target = L.latLng(point.lat, point.lon); const pointPx = map.latLngToContainerPoint(target); const size = map.getSize();
-    if (pointPx.x < 360 || pointPx.y < 110 || pointPx.x > size.x - 80 || pointPx.y > size.y - 80) map.panTo(target, {animate: true});
-  }
-  function fitPoints(points) {
-    if (!points.length) return; const bounds = L.latLngBounds(points.map((p) => [p.lat, p.lon]));
-    if (bounds.isValid()) map.fitBounds(bounds, {paddingTopLeft: [360, 90], paddingBottomRight: [50, 80], maxZoom: 16});
-  }
-  function locateVehicle() {
-    const point = state.latest || sortedPoints(state.currentPoints).at(-1); if (!point) return;
-    map.setView([point.lat, point.lon], Math.max(map.getZoom(), 15), {animate: true});
-    setTimeout(() => map.panBy([-120, 40]), 250);
-  }
+  function renderStopCar(){const s=state.stopCar;if(!s||s.resolved_ms){ui.stop_car_status.classList.add('hidden');stopAlarm();return}ui.stop_car_status.classList.remove('hidden');let text='STOP CAR SENT · DELIVERY UNCONFIRMED';if(s.delivered_ms)text='DELIVERED · WAITING FOR CREW';if(s.crew_ack_ms)text='CREW ACKNOWLEDGED · TEAM CONFIRMATION REQUIRED';if(s.team_ack_ms)text='ACKNOWLEDGEMENT COMPLETE · RESOLUTION REQUIRED';ui.stop_car_status.innerHTML=`<b>${text}</b><small> · sent ${new Date(s.sent_ms).toLocaleTimeString()} · repeats ${s.repeat_count}</small>${s.crew_ack_ms&&!s.team_ack_ms?'<button id="stop-team-ack">ACKNOWLEDGE TO CREW</button>':''}${s.team_ack_ms?'<button id="stop-resolve">RESOLVE STOP CAR</button>':''}`;$('stop-team-ack')?.addEventListener('click',()=>send({type:'stop_car_team_ack',command_id:s.id}));$('stop-resolve')?.addEventListener('click',()=>send({type:'stop_car_resolve',command_id:s.id}))}
 
-  function updateTelemetry(data) {
-    const speed = data.speed_mps == null ? null : data.speed_mps * 3.6;
-    if (speed != null) ui.speed.textContent = speed.toFixed(1);
-    if (Number.isFinite(data.lat) && Number.isFinite(data.lon)) ui.coordinates.textContent = `${data.lat.toFixed(6)}, ${data.lon.toFixed(6)}`;
-    if (data.heading != null) ui.heading.textContent = `${Math.round(data.heading)}° ${headingName(data.heading)}`;
-    if (data.accuracy != null) ui.accuracy.textContent = `${Number(data.accuracy).toFixed(1)} m`;
-    if (data.battery_pct != null) ui.battery.textContent = `${Math.round(data.battery_pct)}%`;
-    if (data.noise_dbfs != null) ui.noise.textContent = `${Number(data.noise_dbfs).toFixed(0)} dBFS${data.noise_active ? ' · ACTIVE' : ''}`;
-    if (data.accel_g != null) ui.acceleration.textContent = `${Number(data.accel_g).toFixed(2)} g${data.motion_active ? ' · ACTIVE' : ''}`;
-    ui.liveState.textContent = speed != null && speed > 3 ? 'On the move' : 'Vehicle tracked';
-  }
-  function headingName(degrees) { return ['N','NE','E','SE','S','SW','W','NW'][Math.round(((degrees % 360) + 360) % 360 / 45) % 8]; }
-  function formatAge(stamp) { if (!stamp) return '—'; const seconds = Math.max(0, Math.round((Date.now() - stamp) / 1000)); return seconds < 2 ? 'just now' : `${seconds} s ago`; }
-  function formatDuration(ms) { const total = Math.max(0, Math.floor((ms || 0) / 1000)); return `${String(Math.floor(total / 3600)).padStart(2,'0')}:${String(Math.floor((total % 3600) / 60)).padStart(2,'0')}:${String(total % 60).padStart(2,'0')}`; }
-  function refreshSignals() {
-    setLight(ui.serverDot, state.authenticated ? 'green' : 'red'); ui.serverStatus.textContent = state.authenticated ? 'SERVER LIVE' : 'OFFLINE';
-    setLight(ui.trackerDot, state.trackerOnline ? 'green' : 'red'); ui.trackerStatus.textContent = state.trackerOnline ? 'PHONE ONLINE' : 'PHONE OFFLINE';
-    const age = state.lastGpsMs ? Date.now() - state.lastGpsMs : Infinity; const color = age < 15000 ? 'green' : age < 60000 ? 'amber' : 'red';
-    setLight(ui.gpsDot, color); ui.gpsStatus.textContent = age < 15000 ? 'GPS LIVE' : age < 60000 ? 'GPS DELAYED' : 'GPS STALE'; ui.lastUpdate.textContent = formatAge(state.lastGpsMs);
-  }
-  function refreshSessionUi() {
-    const summary = state.mode === 'history' ? state.selectedSummary : state.currentSummary; const points = activePointMap();
-    if (!summary) return; let duration = summary.duration_ms || 0;
-    if (state.mode === 'live' && summary.started_ms) duration = Date.now() - summary.started_ms;
-    ui.duration.textContent = formatDuration(duration); ui.distance.textContent = `${((summary.distance_m || 0) / 1000).toFixed(2)} km`; ui.maxSpeed.textContent = `${((summary.max_speed_mps || 0) * 3.6).toFixed(1)} km/h`; ui.trailPoints.textContent = String(points.size);
-  }
+  function applyMileage(m){if(!m)return;state.mileage=m;localStorage.setItem(`tgr-v4-mileage:${auth.room}`,JSON.stringify(m));renderMetrics()}
+  function maybeRestoreMileage(){if(state.restored)return;state.restored=true;try{const cached=JSON.parse(localStorage.getItem(`tgr-v4-mileage:${auth.room}`)||'null');if(cached&&Number(cached.total_m)>Number(state.mileage.total_m||0)+1)send({type:'mileage_restore',mileage:cached})}catch{}}
+  function renderMetrics(){const m=state.mileage||{};ui.trip_distance.textContent=km(m.trip_m);ui.session_distance.textContent=km(m.session_m??state.session?.distance_m);ui.today_distance.textContent=km(m.today_m);ui.total_distance.textContent=km(m.total_m);ui.session_name.textContent=m.session_name||state.session?.name||'Initial session';ui.duration.textContent=duration(state.session?.duration_ms||0);ui.max_speed.textContent=`${((state.session?.max_speed_mps||0)*3.6).toFixed(1)} km/h`;ui.trail_points.textContent=state.session?.point_count||state.points.size;renderSignals()}
+  function renderMileageReport(){if(!ui.mileage_dialog.open)return;const rows=state.mileage.records||[];ui.mileage_records.innerHTML=rows.map(r=>`<tr data-record="${r.id}"><td><input data-mileage-include type="checkbox" ${r.included?'checked':''}></td><td>${esc(r.date)}</td><td><input data-mileage-name type="text" value="${escapeAttr(r.name)}"></td><td>${esc(r.stage_name||'—')}</td><td>${(r.distance_m/1000).toFixed(2)} km</td><td>${duration(r.duration_ms)}</td><td><button type="button" data-mileage-save>Save</button> <button type="button" data-mileage-delete class="danger-ghost">Delete</button></td></tr>`).join('')||'<tr><td colspan="7" class="empty">No closed sessions yet. Start a new session to save the current one.</td></tr>';const included=rows.filter(r=>r.included);ui.report_totals.innerHTML=`<span>Report total: ${(included.reduce((n,r)=>n+r.distance_m,0)/1000).toFixed(2)} km</span><span>Recorded total: ${((state.mileage.total_m||0)/1000).toFixed(2)} km</span>`;ui.mileage_records.querySelectorAll('[data-mileage-include]').forEach(x=>x.addEventListener('change',()=>send({type:'mileage_record_action',action:'include',record_id:x.closest('tr').dataset.record,included:x.checked})));ui.mileage_records.querySelectorAll('[data-mileage-save]').forEach(x=>x.addEventListener('click',()=>{const row=x.closest('tr');send({type:'mileage_record_action',action:'rename',record_id:row.dataset.record,name:row.querySelector('[data-mileage-name]').value})}));ui.mileage_records.querySelectorAll('[data-mileage-delete]').forEach(x=>x.addEventListener('click',()=>{const row=x.closest('tr');if(confirm('Permanently delete this report record? Recorded TOTAL will remain unchanged.'))send({type:'mileage_record_action',action:'delete',record_id:row.dataset.record})}))}
+  function reportRows(){return (state.mileage.records||[]).filter(r=>r.included)}
+  function exportMileageCsv(){const rows=[['Date','Session','Stage','Start','Finish','Distance km','Duration','Max speed km/h'],...reportRows().map(r=>[r.date,r.name,r.stage_name||'',new Date(r.started_ms).toISOString(),new Date(r.ended_ms).toISOString(),(r.distance_m/1000).toFixed(3),duration(r.duration_ms),(r.max_speed_mps*3.6).toFixed(1)])];download('mileage-report.csv',rows.map(r=>r.map(csvCell).join(',')).join('\n'),'text/csv')}
+  function exportMileagePdf(){const jsPDF=window.jspdf?.jsPDF;if(!jsPDF){toast('PDF library unavailable',true);return}const doc=new jsPDF();doc.setFontSize(16);doc.text('TGR-WRT Vehicle Status V4 - Mileage report',14,18);doc.setFontSize(9);let y=30,total=0;for(const r of reportRows()){if(y>280){doc.addPage();y=18}const kmv=r.distance_m/1000;total+=kmv;doc.text(`${r.date} | ${r.name} | ${r.stage_name||'-'} | ${kmv.toFixed(2)} km | ${duration(r.duration_ms)}`,14,y);y+=6}doc.setFontSize(12);doc.text(`Report total: ${total.toFixed(2)} km`,14,y+7);doc.save('mileage-report.pdf')}
 
-  function upsertEvent(event, announce) {
-    if (!event?.id) return; state.events.set(event.id, event); refreshEvents(); updateVehicle(state.latest);
-    if (announce) {
-      if (event.kind === 'crew_sos' || event.kind === 'possible_incident') { playAlarm(); locateEvent(event); }
-      else if (event.kind === 'crew_ok') { showEventToast(event); playInfo(); }
-      else if (event.kind === 'service_arrival') { state.serviceInside = true; renderService(); showToast('Vehicle arrived at SERVICE'); playInfo(); }
-      else if (event.kind === 'service_departure') { state.serviceInside = false; renderService(); showToast('Vehicle departed SERVICE'); playInfo(); }
-    }
-  }
-  function eventTitle(kind) { return ({crew_sos:'CREW SOS',possible_incident:'POSSIBLE INCIDENT',crew_ok:'CREW OK',service_arrival:'ARRIVED AT SERVICE',service_departure:'DEPARTED SERVICE',status_request:'STATUS REQUEST'})[kind] || kind.replaceAll('_',' ').toUpperCase(); }
-  function dangerEvent(event) { return event.kind === 'crew_sos' || event.kind === 'possible_incident'; }
-  function primaryEvent(event) {
-    if (!dangerEvent(event) || event.resolved_ms) return false;
-    if (!event.acknowledged_ms) return true;
-    return event.kind === 'crew_sos' && Date.now() - event.created_ms < 60000;
-  }
-  function refreshEvents() {
-    const events = [...state.events.values()].sort((a,b) => b.created_ms - a.created_ms);
-    const active = events.filter((e) => (dangerEvent(e) && !e.resolved_ms) || (e.kind === 'crew_ok' && !e.acknowledged_ms));
-    if (ui.activeCount) ui.activeCount.textContent = String(active.length); ui.activeEvents.innerHTML = active.length ? active.map((e) => eventCard(e, true)).join('') : '<p class="empty">No active alerts.</p>';
-    ui.eventLog.innerHTML = events.length ? events.map((e) => eventCard(e, false)).join('') : '<p class="empty">No events in this temporary session.</p>';
-    const primary = events.filter(primaryEvent);
-    ui.primaryAlerts.innerHTML = primary.map((e) => primaryCard(e)).join('');
-    renderIncidentMarkers(events);
-    bindEventActions();
-    if (!primary.some((e) => !e.muted_ms)) stopAlarm();
-  }
-  function eventCard(event, active) {
-    const cls = dangerEvent(event) ? 'danger' : 'info'; const status = event.resolved_ms ? 'Resolved' : event.acknowledged_ms ? 'Team acknowledged' : event.delivered_ms ? 'Delivered' : 'Open';
-    const isDanger = dangerEvent(event); const showActions = active || (event.kind === 'crew_ok' && !event.acknowledged_ms);
-    const buttons = showActions ? `<div class="event-actions">${event.acknowledged_ms ? '' : `<button data-action="acknowledge" data-event="${escapeHtml(event.id)}">Team acknowledge</button>`}${isDanger ? `<button data-locate="${escapeHtml(event.id)}">Locate</button>${event.muted_ms ? '' : `<button data-action="mute" data-event="${escapeHtml(event.id)}">Mute</button>`}${event.resolved_ms ? '' : `<button data-action="resolve" data-event="${escapeHtml(event.id)}">Resolve</button>`}` : ''}</div>` : '';
-    const acknowledgement = event.acknowledged_ms ? `<small class="ack-time">Team Acknowledgement: ${new Date(event.acknowledged_ms).toLocaleTimeString()}</small>` : '';
-    return `<article class="event-item ${cls}"><header><strong>${eventTitle(event.kind)}</strong><time>${new Date(event.created_ms).toLocaleTimeString()}</time></header><p>${status}${event.detail ? ` · ${escapeHtml(event.detail)}` : ''}</p>${acknowledgement}${buttons}</article>`;
-  }
-  function primaryCard(event) {
-    const blinking = event.kind === 'crew_sos' && !event.acknowledged_ms;
-    return `<article class="primary-alert${blinking ? ' blinking' : ''}"><header><h2>${eventTitle(event.kind)}</h2><time>${new Date(event.created_ms).toLocaleTimeString()}</time></header><p>${event.acknowledged_ms ? 'TEAM ACKNOWLEDGED · incident remains open' : 'Awaiting Team Acknowledgement'}</p><div class="event-actions">${event.acknowledged_ms ? '' : `<button data-action="acknowledge" data-event="${escapeHtml(event.id)}">TEAM ACKNOWLEDGE</button>`}<button data-locate="${escapeHtml(event.id)}">LOCATE VEHICLE</button>${event.muted_ms ? '' : `<button data-action="mute" data-event="${escapeHtml(event.id)}">MUTE</button>`}</div></article>`;
-  }
-  function bindEventActions() {
-    document.querySelectorAll('[data-action]').forEach((button) => button.addEventListener('click', () => send({type:'event_action', event_id:button.dataset.event, action:button.dataset.action})));
-    document.querySelectorAll('[data-locate]').forEach((button) => button.addEventListener('click', () => locateEvent(state.events.get(button.dataset.locate))));
-  }
-  function locateEvent(event) {
-    if (Number.isFinite(event?.lat) && Number.isFinite(event?.lon)) { map.setView([event.lat,event.lon], Math.max(map.getZoom(),16), {animate:true}); setTimeout(() => map.panBy([-120,40]),250); }
-    else locateVehicle();
-  }
-  function renderIncidentMarkers(events) {
-    incidentLayer.clearLayers();
-    events.filter((e) => dangerEvent(e) && !e.marker_deleted_ms && Number.isFinite(e.lat) && Number.isFinite(e.lon)).forEach((event) => {
-      const icon = L.divIcon({className:'', iconSize:[22,22], iconAnchor:[11,22], html:`<div class="incident-pin${event.kind === 'crew_sos' ? ' sos' : ''}"></div>`});
-      const popup = document.createElement('div'); popup.className = 'incident-popup';
-      const title = document.createElement('strong'); title.textContent = eventTitle(event.kind);
-      const time = document.createElement('div'); time.textContent = new Date(event.created_ms).toLocaleString();
-      const coordinates = document.createElement('div'); coordinates.textContent = `${event.lat.toFixed(6)}, ${event.lon.toFixed(6)}`;
-      const status = document.createElement('div'); status.textContent = event.acknowledged_ms ? `Team acknowledged ${new Date(event.acknowledged_ms).toLocaleTimeString()}` : 'Awaiting Team Acknowledgement';
-      const remove = document.createElement('button'); remove.type = 'button'; remove.textContent = 'DELETE MARKER';
-      remove.addEventListener('click', () => { if (confirm('Delete only this incident location marker? The alarm and event remain unchanged.')) send({type:'event_action',event_id:event.id,action:'delete_marker'}); });
-      popup.append(title,time,coordinates,status,remove);
-      L.marker([event.lat,event.lon],{icon,zIndexOffset:900}).bindTooltip(eventTitle(event.kind)).bindPopup(popup).addTo(incidentLayer);
-    });
-  }
-  function escapeHtml(value) { return String(value).replace(/[&<>'"]/g, (char) => ({'&':'&amp;','<':'&lt;','>':'&gt;',"'":'&#39;','"':'&quot;'}[char])); }
-  function showToast(text) { const toast = document.createElement('div'); toast.className = 'toast'; toast.textContent = text; ui.toasts.append(toast); setTimeout(() => toast.remove(), 10000); }
-  function showEventToast(event) {
-    const toast = document.createElement('div'); toast.className = 'toast';
-    const label = document.createElement('strong'); label.textContent = 'CREW OK';
-    const button = document.createElement('button'); button.type = 'button'; button.textContent = 'TEAM ACKNOWLEDGE'; button.style.marginLeft = '.7rem';
-    button.addEventListener('click', () => { send({type:'event_action',event_id:event.id,action:'acknowledge'}); toast.remove(); });
-    toast.append(label, button); ui.toasts.append(toast); setTimeout(() => toast.remove(), 10000);
-  }
+  function renderSessions(){ui.session_list.innerHTML=state.sessions.map(s=>`<button class="list-row" data-session="${s.id}"><b>${esc(s.name||'Session')}</b><br>${new Date(s.started_ms).toLocaleString()} · ${(s.distance_m/1000).toFixed(2)} km</button>`).join('')||'<p class="empty">No sessions.</p>';ui.session_list.querySelectorAll('[data-session]').forEach(b=>b.addEventListener('click',()=>send({type:'load_session',session_id:b.dataset.session})))}
+  function selectTab(name){['live','history','events'].forEach(n=>{$(`${n}-tab`).classList.toggle('active',n===name);$(`${n}-panel`).classList.toggle('hidden',n!==name)});if(name==='history')renderSessions()}
+  function routeExport(kind){const pts=sortedPoints();if(!pts.length){toast('No route points to export',true);return}if(kind==='csv'){const rows=[['seq','latitude','longitude','accuracy_m','speed_kmh','heading','gps_time'],...pts.map(p=>[p.seq,p.lat,p.lon,p.accuracy,p.speed_mps==null?'':(p.speed_mps*3.6).toFixed(2),p.heading??'',new Date(p.gps_time_ms).toISOString()])];download('vehicle-route.csv',rows.map(r=>r.map(csvCell).join(',')).join('\n'),'text/csv')}else{const trk=pts.map(p=>`<trkpt lat="${p.lat}" lon="${p.lon}"><time>${new Date(p.gps_time_ms).toISOString()}</time></trkpt>`).join('');download('vehicle-route.gpx',`<?xml version="1.0"?><gpx version="1.1" creator="TGR-WRT V4"><trk><name>${xml(state.session?.name||'Vehicle route')}</name><trkseg>${trk}</trkseg></trk></gpx>`,'application/gpx+xml')}}
 
-  function audioContext() { state.audio ||= new (window.AudioContext || window.webkitAudioContext)(); if (state.audio.state === 'suspended') state.audio.resume(); return state.audio; }
-  function tone(frequency, duration, offset = 0, volume = state.sound.volume) {
-    if (volume <= 0) return; const context = audioContext(); const oscillator = context.createOscillator(); const gain = context.createGain();
-    oscillator.frequency.value = frequency; gain.gain.setValueAtTime(0.0001, context.currentTime + offset); gain.gain.exponentialRampToValueAtTime(Math.max(.001, volume * .16), context.currentTime + offset + .015); gain.gain.exponentialRampToValueAtTime(.0001, context.currentTime + offset + duration);
-    oscillator.connect(gain).connect(context.destination); oscillator.start(context.currentTime + offset); oscillator.stop(context.currentTime + offset + duration + .02);
-  }
-  function alarmPulse() {
-    if (state.sound.alarm === 'off') return;
-    if (state.sound.alarm === 'siren') { tone(620,.34,0); tone(920,.34,.35); }
-    else { tone(880,.16,0); tone(880,.16,.23); tone(660,.24,.48); }
-  }
-  function playAlarm() { alarmPulse(); clearInterval(state.soundTimer); if (state.sound.alarm !== 'off') state.soundTimer = setInterval(alarmPulse, 1800); }
-  function stopAlarm() { clearInterval(state.soundTimer); state.soundTimer = null; }
-  function playInfo(pattern = state.sound.info, volume = state.sound.volume) { if (pattern === 'off') return; if (pattern === 'beep') tone(760,.18,0,volume); else { tone(660,.14,0,volume); tone(920,.22,.16,volume); } }
+  function populateSettings(){const s=state.service||{},m=state.monitoring||{};ui.service_diameter.value=s.diameter_m||20;ui.service_confirm.value=s.confirm_seconds??3;ui.service_hysteresis.value=s.hysteresis_m??5;ui.noise_enabled.checked=!!m.noise_enabled;ui.noise_threshold.value=m.noise_threshold_dbfs??-28;ui.noise_duration.value=m.noise_duration_ms??1500;ui.incident_enabled.checked=m.incident_enabled!==false;ui.incident_threshold.value=m.incident_threshold_g??2.5;ui.incident_cooldown.value=(m.incident_cooldown_ms??30000)/1000;renderIdentity()}
+  function saveSettings(e){e.preventDefault();state.sound={alarm:ui.alarm_pattern.value,info:ui.info_pattern.value,volume:+ui.sound_volume.value};localStorage.setItem('tgr-v4-sound',JSON.stringify(state.sound));send({type:'monitoring_update',monitoring:{noise_enabled:ui.noise_enabled.checked,noise_threshold_dbfs:+ui.noise_threshold.value,noise_duration_ms:+ui.noise_duration.value,incident_enabled:ui.incident_enabled.checked,incident_threshold_g:+ui.incident_threshold.value,incident_cooldown_ms:+ui.incident_cooldown.value*1000}});send({type:'identity_update',preset:ui.vehicle_preset.value,initials:ui.vehicle_initials.value});ui.settings_dialog.close()}
+  function renderSystemCheck(){const age=state.lastGps?Date.now()-state.lastGps:Infinity;const checks=[['Server communication',state.server,'Connected','Not connected'],['Vehicle phone',state.tracker,'Connected','Not connected'],['GPS',age<15000,'Live',isFinite(age)?`Last update ${ago(age)}`:'No fix'],['Microphone',state.lastPoint?.noise_dbfs!=null,'Telemetry available',state.monitoring.noise_enabled?'Waiting / unavailable':'Disabled'],['Motion sensor',state.lastPoint?.accel_g!=null,'Telemetry available','Waiting / unavailable'],['Notification sound',state.sound.info!=='off','Configured','Disabled'],['Alarm sound',state.sound.alarm!=='off','Configured','Disabled']];ui.system_check_list.innerHTML=checks.map(c=>`<div class="check-item"><span>${c[0]}</span><b class="${c[1]?'ok':'warn'}">${c[1]?c[2]:c[3]}</b></div>`).join('')}
 
-  function renderService() {
-    if (state.serviceCircle) { map.removeLayer(state.serviceCircle); state.serviceCircle = null; }
-    if (Number.isFinite(state.service?.lat) && Number.isFinite(state.service?.lon)) {
-      state.serviceCircle = L.circle([state.service.lat,state.service.lon], {radius:(state.service.diameter_m || 20)/2,color:'#159b55',weight:2,fillColor:'#37d47f',fillOpacity:.2}).addTo(map);
-      state.serviceCircle.bindTooltip('SERVICE',{permanent:true,direction:'top',offset:[0,-8],className:'service-label'});
-      ui.serviceState.textContent = state.serviceInside == null ? 'Defined' : state.serviceInside ? 'IN SERVICE' : 'Outside service';
-    } else ui.serviceState.textContent = 'Not defined';
-  }
-  function beginServicePick() { state.mapPickService = true; ui.pickNote.classList.remove('hidden'); ui.settings.close(); map.getContainer().style.cursor = 'crosshair'; }
-  function cancelServicePick() { state.mapPickService = false; ui.pickNote.classList.add('hidden'); map.getContainer().style.cursor = ''; }
-  map.on('click', (event) => {
-    if (!state.mapPickService) return;
-    send({type:'service_update',service:{lat:event.latlng.lat,lon:event.latlng.lng,diameter_m:Number(ui.serviceDiameter.value),confirm_seconds:Number(ui.serviceConfirm.value),hysteresis_m:Number(ui.serviceHysteresis.value)}});
-    cancelServicePick(); showToast('SERVICE area defined');
-  });
+  function ensureAudio(){audioCtx ||= new (window.AudioContext||window.webkitAudioContext)();audioCtx.resume();return audioCtx}
+  function tone(freq,start,duration,gain=.12){const c=ensureAudio(),o=c.createOscillator(),g=c.createGain();o.frequency.value=freq;o.connect(g);g.connect(c.destination);g.gain.value=gain*state.sound.volume;o.start(c.currentTime+start);o.stop(c.currentTime+start+duration)}
+  function playInfo(){if(state.sound.info==='off')return;state.sound.info==='beep'?tone(720,0,.16):[tone(620,0,.12),tone(880,.13,.18)]}
+  function playAlarm(){if(state.sound.alarm==='off')return;stopAlarm();let count=0;const pulse=()=>{tone(state.sound.alarm==='siren'?520+(count%2)*260:760,0,.22,.18);if(++count>20)stopAlarm()};pulse();alarmTimer=setInterval(pulse,500)}
+  function stopAlarm(){clearInterval(alarmTimer);alarmTimer=null}
 
-  function populateSettings() {
-    const m = state.monitoring || {}; const s = state.service || {};
-    if (s.diameter_m != null) ui.serviceDiameter.value = s.diameter_m; if (s.confirm_seconds != null) ui.serviceConfirm.value = s.confirm_seconds; if (s.hysteresis_m != null) ui.serviceHysteresis.value = s.hysteresis_m;
-    ui.noiseEnabled.checked = Boolean(m.noise_enabled); if (m.noise_threshold_dbfs != null) ui.noiseThreshold.value = m.noise_threshold_dbfs; if (m.noise_duration_ms != null) ui.noiseDuration.value = m.noise_duration_ms;
-    ui.incidentEnabled.checked = m.incident_enabled !== false; if (m.incident_threshold_g != null) ui.incidentThreshold.value = m.incident_threshold_g; if (m.incident_cooldown_ms != null) ui.incidentCooldown.value = m.incident_cooldown_ms / 1000;
-    const identity = state.vehicleIdentity || {preset:'EE',initials:'EE'}; ui.vehiclePreset.value = identity.preset || 'EE'; ui.vehicleCustom.value = identity.preset === 'CUSTOM' ? identity.initials : (ui.vehicleCustom.value || 'CAR'); updateVehiclePreview();
-    ui.alarmPattern.value = state.sound.alarm; ui.infoPattern.value = state.sound.info; ui.soundVolume.value = state.sound.volume;
-  }
-  function updateVehiclePreview() {
-    const colors = {EE:'#e21d2f',OS:'#08a9cf',SP:'#8b4bc2',TK:'#169b55',OI:'#d8ad00',KR:'#17191d',CUSTOM:'#6f7782'}; const preset = ui.vehiclePreset.value;
-    ui.vehicleCustom.disabled = preset !== 'CUSTOM'; ui.vehicleCustom.required = preset === 'CUSTOM'; const initials = preset === 'CUSTOM' ? (ui.vehicleCustom.value.trim().toUpperCase() || 'CAR') : preset;
-    ui.vehiclePreview.textContent = initials.slice(0,4); ui.vehiclePreview.style.background = colors[preset] || colors.CUSTOM;
-  }
-  function renderVehicleIdentity() {
-    const identity = state.vehicleIdentity || {initials:'EE',color:'#e21d2f'}; ui.vehicleIdBadge.textContent = identity.initials || 'EE'; ui.vehicleIdBadge.style.background = identity.color || '#6f7782';
-  }
-  function saveSettings() {
-    state.sound = {alarm:ui.alarmPattern.value,info:ui.infoPattern.value,volume:Number(ui.soundVolume.value)}; saveSoundSettings();
-    send({type:'monitoring_update',monitoring:{noise_enabled:ui.noiseEnabled.checked,noise_threshold_dbfs:Number(ui.noiseThreshold.value),noise_duration_ms:Number(ui.noiseDuration.value),incident_enabled:ui.incidentEnabled.checked,incident_threshold_g:Number(ui.incidentThreshold.value),incident_cooldown_ms:Number(ui.incidentCooldown.value)*1000}});
-    if (Number.isFinite(state.service?.lat)) send({type:'service_update',service:{lat:state.service.lat,lon:state.service.lon,diameter_m:Number(ui.serviceDiameter.value),confirm_seconds:Number(ui.serviceConfirm.value),hysteresis_m:Number(ui.serviceHysteresis.value)}});
-    send({type:'vehicle_identity_update',vehicle_identity:{preset:ui.vehiclePreset.value,initials:ui.vehicleCustom.value.trim().toUpperCase()}});
-  }
+  function fitLatLngs(points){if(!points?.length)return;const bounds=L.latLngBounds(points.map(p=>Array.isArray(p)?p:[p.lat,p.lon]));if(bounds.isValid())map.fitBounds(bounds,{padding:[30,30]})}
+  function selectedStage(){return state.stages.find(s=>s.id===state.selectedStageId)}
+  function toast(text,danger=false){const n=document.createElement('div');n.className=`toast${danger?' danger':''}`;n.textContent=text;ui.toast_stack.append(n);setTimeout(()=>n.remove(),5000)}
+  function ago(ms){if(ms<1000)return'now';const s=Math.floor(ms/1000);if(s<60)return`${s} s ago`;const m=Math.floor(s/60);return m<60?`${m} min ago`:`${Math.floor(m/60)} h ago`}
+  function duration(ms){const s=Math.max(0,Math.floor(ms/1000));return`${String(Math.floor(s/3600)).padStart(2,'0')}:${String(Math.floor(s%3600/60)).padStart(2,'0')}:${String(s%60).padStart(2,'0')}`}
+  function km(m){return`${((Number(m)||0)/1000).toFixed(2)} km`}
+  function labelEvent(k){return({crew_sos:'CREW SOS',crew_ok:'CREW OK',possible_incident:'POSSIBLE INCIDENT',status_request:'STATUS REQUEST',service_arrival:'SERVICE ARRIVAL',service_departure:'SERVICE DEPARTURE',stage_start_approach:'STAGE START NEAR',stage_finish_approach:'STAGE FINISH NEAR'})[k]||k.replaceAll('_',' ').toUpperCase()}
+  function esc(v){return String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
+  function escapeAttr(v){return esc(v)}function xml(v){return esc(v)}
+  function csvCell(v){const s=String(v??'');return/[",\n]/.test(s)?`"${s.replaceAll('"','""')}"`:s}
+  function download(name,text,type){const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([text],{type}));a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000)}
 
-  function refreshSessions() {
-    ui.sessionList.innerHTML = state.sessions.length ? state.sessions.map((session) => `<button class="session-row" data-session="${escapeHtml(session.id)}"><strong>${session.current ? 'Current session' : new Date(session.started_ms).toLocaleString()}</strong><span>${session.point_count} points · ${(session.distance_m/1000).toFixed(2)} km</span></button>`).join('') : '<p class="empty">No previous sessions.</p>';
-    ui.sessionList.querySelectorAll('[data-session]').forEach((button) => button.addEventListener('click', () => send({type:'load_session',session_id:button.dataset.session})));
-  }
-  function selectTab(name) {
-    state.mode = name === 'history' ? 'history' : 'live';
-    [ui.liveTab,ui.historyTab,ui.eventsTab].forEach((node) => node.classList.remove('active'));
-    [ui.livePanel,ui.historyPanel,ui.eventsPanel].forEach((node) => node.classList.add('hidden'));
-    if (name === 'live') { ui.liveTab.classList.add('active'); ui.livePanel.classList.remove('hidden'); refreshRoute(); }
-    else if (name === 'history') { ui.historyTab.classList.add('active'); ui.historyPanel.classList.remove('hidden'); refreshSessions(); }
-    else { ui.eventsTab.classList.add('active'); ui.eventsPanel.classList.remove('hidden'); }
-  }
-
-  function exportData(format) {
-    const points = sortedPoints(activePointMap()); if (!points.length) { showToast('No route points to export'); return; }
-    let content; let type; let extension;
-    if (format === 'csv') {
-      const header = 'seq,latitude,longitude,accuracy_m,speed_mps,heading,altitude,gps_time_iso,received_time_iso,battery_pct,noise_dbfs,accel_g';
-      const rows = points.map((p) => [p.seq,p.lat,p.lon,p.accuracy,p.speed_mps??'',p.heading??'',p.altitude??'',new Date(p.gps_time_ms).toISOString(),new Date(p.received_ms).toISOString(),p.battery_pct??'',p.noise_dbfs??'',p.accel_g??''].join(','));
-      content = [header,...rows].join('\n'); type = 'text/csv'; extension = 'csv';
-    } else {
-      const segments = points.map((p) => `<trkpt lat="${p.lat}" lon="${p.lon}">${p.altitude == null ? '' : `<ele>${p.altitude}</ele>`}<time>${new Date(p.gps_time_ms).toISOString()}</time></trkpt>`).join('');
-      content = `<?xml version="1.0" encoding="UTF-8"?><gpx version="1.1" creator="TGR-WRT Vehicle Status V3" xmlns="http://www.topografix.com/GPX/1/1"><trk><name>${escapeHtml(auth.room)}</name><trkseg>${segments}</trkseg></trk></gpx>`; type = 'application/gpx+xml'; extension = 'gpx';
-    }
-    const link = document.createElement('a'); link.href = URL.createObjectURL(new Blob([content],{type})); link.download = `tgr-wrt-${auth.room}-${Date.now()}.${extension}`; link.click(); setTimeout(() => URL.revokeObjectURL(link.href),1000);
-  }
-
-  ui.locate.addEventListener('click', locateVehicle); ui.fit.addEventListener('click', () => fitPoints(sortedPoints(activePointMap()))); ui.setService.addEventListener('click', beginServicePick); ui.cancelPick.addEventListener('click', cancelServicePick); ui.repositionService.addEventListener('click', beginServicePick);
-  ui.clearService.addEventListener('click', () => { send({type:'service_update',service:{clear:true}}); ui.settings.close(); });
-  ui.requestStatus.addEventListener('click', () => { send({type:'request_status'}); showToast('Crew status requested'); });
-  ui.newSession.addEventListener('click', () => { if (confirm('ZERO the live route and start a new temporary session?')) send({type:'new_session'}); });
-  ui.liveTab.addEventListener('click', () => selectTab('live')); ui.historyTab.addEventListener('click', () => selectTab('history')); ui.eventsTab.addEventListener('click', () => selectTab('events'));
-  ui.exportCsv.addEventListener('click', () => exportData('csv')); ui.exportGpx.addEventListener('click', () => exportData('gpx'));
-  ui.settingsOpen.addEventListener('click', () => { populateSettings(); ui.settings.showModal(); });
-  ui.settingsForm.addEventListener('submit', saveSettings); ui.testSound.addEventListener('click', () => playInfo(ui.infoPattern.value, Number(ui.soundVolume.value)));
-  ui.vehiclePreset.addEventListener('change', updateVehiclePreview); ui.vehicleCustom.addEventListener('input', updateVehiclePreview);
-  setInterval(() => { refreshSignals(); refreshSessionUi(); refreshEvents(); },1000);
-  window.addEventListener('resize', () => map.invalidateSize());
-  renderVehicleIdentity(); populateSettings(); connect();
+  $('locate-vehicle').addEventListener('click',()=>state.lastPoint&&map.setView([state.lastPoint.lat,state.lastPoint.lon],17));$('locate-service').addEventListener('click',()=>state.service?.lat!=null&&map.setView([state.service.lat,state.service.lon],17));$('fit-stage').addEventListener('click',()=>{const s=selectedStage();if(s)fitLatLngs(s.coords)});$('fit-route').addEventListener('click',()=>fitLatLngs(sortedPoints()));$('set-service').addEventListener('click',beginServicePick);$('cancel-map-pick').addEventListener('click',cancelServicePick);$('reposition-service').addEventListener('click',beginServicePick);$('clear-service').addEventListener('click',()=>send({type:'service_update',service:{clear:true}}));
+  $('request-status').addEventListener('click',()=>{send({type:'request_status'});toast('Crew status requested')});$('stop-car').addEventListener('click',()=>{if(confirm('Send the emergency STOP CAR command to the vehicle phone?')){send({type:'stop_car_send'});playAlarm()}});
+  $('zero-trip').addEventListener('click',()=>send({type:'zero_trip'}));$('new-session').addEventListener('click',()=>{ui.new_session_name.value='';ui.new_session_dialog.showModal();ui.new_session_name.focus()});ui.new_session_form.addEventListener('submit',e=>{e.preventDefault();const name=ui.new_session_name.value.trim();if(name){send({type:'new_session',name});ui.new_session_dialog.close()}});
+  $('live-tab').addEventListener('click',()=>selectTab('live'));$('history-tab').addEventListener('click',()=>selectTab('history'));$('events-tab').addEventListener('click',()=>selectTab('events'));$('export-csv').addEventListener('click',()=>routeExport('csv'));$('export-gpx').addEventListener('click',()=>routeExport('gpx'));
+  ui.settings_open.addEventListener('click',()=>{populateSettings();ui.settings_dialog.showModal()});ui.settings_form.addEventListener('submit',saveSettings);$('test-sound').addEventListener('click',()=>{if(ui.info_pattern.value==='off'){toast('Selected sound is Off');return}const old={...state.sound};state.sound.info=ui.info_pattern.value;state.sound.volume=+ui.sound_volume.value;playInfo();state.sound=old});$('reset-total').addEventListener('click',()=>{if(confirm('Reset ALL mileage totals and report records? This cannot be undone.'))send({type:'mileage_total_reset'})});
+  ui.stages_open.addEventListener('click',()=>ui.stages_dialog.showModal());ui.stage_import.addEventListener('click',()=>{state.replaceStageId=null;ui.stage_file.click()});ui.stage_file.addEventListener('change',()=>{const f=ui.stage_file.files[0];if(f)previewStage(f);ui.stage_file.value=''});ui.stage_preview_form.addEventListener('submit',e=>{e.preventDefault();const selected=[...ui.stage_preview_list.querySelectorAll('[data-candidate]:checked')].map(x=>state.stagePreview.candidates[+x.dataset.candidate]);if(!selected.length){toast('Select at least one route',true);return}send({type:'stages_import',filename:state.stagePreview.filename,stages:selected,replace_id:state.replaceStageId});ui.stage_preview_dialog.close();state.replaceStageId=null});
+  $('mileage-report').addEventListener('click',()=>{ui.mileage_dialog.showModal();renderMileageReport()});$('report-all').addEventListener('click',()=>send({type:'mileage_record_action',action:'select_all',included:true}));$('report-none').addEventListener('click',()=>send({type:'mileage_record_action',action:'select_all',included:false}));$('report-csv').addEventListener('click',exportMileageCsv);$('report-pdf').addEventListener('click',exportMileagePdf);
+  $('system-check-open').addEventListener('click',()=>{renderSystemCheck();ui.system_check_dialog.showModal()});$('check-info-sound').addEventListener('click',playInfo);$('check-alarm-sound').addEventListener('click',()=>{playAlarm();setTimeout(stopAlarm,2200)});
+  window.addEventListener('resize',()=>map.invalidateSize());setInterval(()=>{renderSignals();renderMetrics()},1000);
+  try{state.sound={...state.sound,...JSON.parse(localStorage.getItem('tgr-v4-sound')||'{}')}}catch{}connect();
 })();
