@@ -1,16 +1,8 @@
 FROM python:3.12-slim
-
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
-
 WORKDIR /app
-
-COPY requirements.txt ./
+COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
-
-COPY app.py ./
-COPY public ./public
-
-EXPOSE 3000
-
+COPY . .
 CMD ["python", "app.py"]

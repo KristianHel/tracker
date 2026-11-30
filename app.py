@@ -1,23 +1,30 @@
-"""TGR-WRT Vehicle Status V3.
+"""TGR-WRT Vehicle Status V4.
 
-In-memory rally vehicle telemetry relay built on aiohttp WebSockets.
-Route history, events, service configuration and acknowledgements are intentionally
-non-persistent and disappear whenever the service restarts.
+The V4 server deliberately retains the V3 aiohttp/WebSocket relay architecture.
+Live route, stage definitions and alerts are room-scoped in memory. Mileage ledgers
+are backed up to SQLite and to the team browser so they can be restored after a
+service restart. This application supplements, and never replaces, official
+rally safety communications.
 """
 from __future__ import annotations
 
 import asyncio
 import hmac
+import io
 import json
 import math
 import os
 import re
+import sqlite3
 import time
 import uuid
+import zipfile
 from collections import deque
 from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from xml.etree import ElementTree as ET
 
 from aiohttp import WSMsgType, web
 
@@ -30,8 +37,12 @@ EVENT_LIMIT = max(50, int(os.getenv("EVENT_LIMIT", "500")))
 MAX_ACCURACY_M = float(os.getenv("MAX_ACCURACY_M", "75"))
 STATIONARY_SPEED_MPS = float(os.getenv("STATIONARY_SPEED_MPS", "1.5"))
 MAX_PLAUSIBLE_SPEED_MPS = float(os.getenv("MAX_PLAUSIBLE_SPEED_MPS", "120"))
+MILEAGE_DB_PATH = Path(os.getenv("MILEAGE_DB_PATH", "data/mileage.sqlite3"))
 SYNC_CHUNK_SIZE = 250
 HEARTBEAT_SECONDS = 10
+MAX_STAGE_UPLOAD = 8 * 1024 * 1024
+MAX_STAGE_POINTS = 20_000
+MAX_STAGES = 50
 ID_PATTERN = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 
 
@@ -39,8 +50,8 @@ def now_ms() -> int:
     return int(time.time() * 1000)
 
 
-def new_session_id() -> str:
-    return f"session-{now_ms()}-{uuid.uuid4().hex[:8]}"
+def new_id(prefix: str) -> str:
+    return f"{prefix}-{now_ms()}-{uuid.uuid4().hex[:8]}"
 
 
 def haversine_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
@@ -50,6 +61,10 @@ def haversine_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
     dlambda = math.radians(lon2 - lon1)
     a = math.sin(dphi / 2) ** 2 + math.cos(phi1) * math.cos(phi2) * math.sin(dlambda / 2) ** 2
     return 2 * radius * math.atan2(math.sqrt(a), math.sqrt(1 - a))
+
+
+def route_length_m(coords: list[list[float]]) -> float:
+    return sum(haversine_m(a[0], a[1], b[0], b[1]) for a, b in zip(coords, coords[1:]))
 
 
 def finite_number(value: Any, *, optional: bool = False) -> float | None:
@@ -69,6 +84,10 @@ def bounded_number(value: Any, low: float, high: float, name: str) -> float:
     if not low <= number <= high:
         raise ValueError(f"{name} is out of range")
     return number
+
+
+def date_key(timestamp_ms: int) -> str:
+    return datetime.fromtimestamp(timestamp_ms / 1000, timezone.utc).date().isoformat()
 
 
 @dataclass(slots=True)
@@ -94,13 +113,15 @@ class TrackPoint:
 
 @dataclass
 class SessionRecord:
-    id: str = field(default_factory=new_session_id)
+    id: str = field(default_factory=lambda: new_id("session"))
+    name: str = "Initial session"
     started_ms: int = field(default_factory=now_ms)
     ended_ms: int | None = None
     points: deque[TrackPoint] = field(default_factory=lambda: deque(maxlen=HISTORY_LIMIT))
     next_seq: int = 1
     distance_m: float = 0.0
     max_speed_mps: float = 0.0
+    daily_m: dict[str, float] = field(default_factory=dict)
 
     @property
     def latest(self) -> TrackPoint | None:
@@ -109,15 +130,30 @@ class SessionRecord:
     def summary(self, current: bool = False) -> dict[str, Any]:
         end_ms = self.ended_ms or (self.latest.received_ms if self.latest else now_ms())
         return {
-            "id": self.id,
-            "started_ms": self.started_ms,
-            "ended_ms": self.ended_ms,
-            "duration_ms": max(0, end_ms - self.started_ms),
-            "point_count": len(self.points),
-            "distance_m": round(self.distance_m, 2),
-            "max_speed_mps": round(self.max_speed_mps, 3),
+            "id": self.id, "name": self.name, "started_ms": self.started_ms,
+            "ended_ms": self.ended_ms, "duration_ms": max(0, end_ms - self.started_ms),
+            "point_count": len(self.points), "distance_m": round(self.distance_m, 2),
+            "max_speed_mps": round(self.max_speed_mps, 3), "daily_m": self.daily_m,
             "current": current,
         }
+
+
+@dataclass
+class MileageRecord:
+    id: str
+    session_id: str
+    date: str
+    name: str
+    stage_name: str | None
+    started_ms: int
+    ended_ms: int
+    distance_m: float
+    duration_ms: int
+    max_speed_mps: float
+    included: bool = True
+
+    def wire(self) -> dict[str, Any]:
+        return asdict(self)
 
 
 @dataclass
@@ -135,44 +171,96 @@ class EventRecord:
     acknowledged_by: str | None = None
     muted_ms: int | None = None
     resolved_ms: int | None = None
-    marker_deleted_ms: int | None = None
+
+    def wire(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class StageRecord:
+    id: str
+    name: str
+    filename: str
+    coords: list[list[float]]
+    length_m: float
+    visible: bool = True
+    start_enabled: bool = True
+    start_distance_m: float = 200.0
+    finish_enabled: bool = True
+    finish_distance_m: float = 200.0
+
+    def wire(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class StopCarState:
+    id: str
+    sent_ms: int
+    delivered_ms: int | None = None
+    crew_ack_ms: int | None = None
+    team_ack_ms: int | None = None
+    resolved_ms: int | None = None
+    repeat_count: int = 1
 
     def wire(self) -> dict[str, Any]:
         return asdict(self)
 
 
 DEFAULT_MONITORING = {
-    "noise_enabled": False,
-    "noise_threshold_dbfs": -28.0,
-    "noise_duration_ms": 1500,
-    "incident_enabled": True,
-    "incident_threshold_g": 2.5,
-    "incident_cooldown_ms": 30000,
+    "noise_enabled": False, "noise_threshold_dbfs": -28.0,
+    "noise_duration_ms": 1500, "incident_enabled": True,
+    "incident_threshold_g": 2.5, "incident_cooldown_ms": 30000,
 }
-
 DEFAULT_SERVICE = {
-    "lat": None,
-    "lon": None,
-    "diameter_m": 20.0,
-    "confirm_seconds": 3.0,
-    "hysteresis_m": 5.0,
+    "lat": None, "lon": None, "diameter_m": 20.0,
+    "confirm_seconds": 3.0, "hysteresis_m": 5.0,
+}
+DEFAULT_IDENTITY = {"preset": "EE", "initials": "EE", "color": "#e31937"}
+IDENTITY_COLORS = {
+    "EE": "#e31937", "OS": "#00a7d8", "SP": "#7b3fc6",
+    "TK": "#168f49", "OI": "#f1b900", "KR": "#12151a", "CUSTOM": "#68717c",
 }
 
-VEHICLE_PRESETS = {
-    "EE": "#e21d2f",
-    "OS": "#08a9cf",
-    "SP": "#8b4bc2",
-    "TK": "#169b55",
-    "OI": "#d8ad00",
-    "KR": "#17191d",
-    "CUSTOM": "#6f7782",
-}
 
-DEFAULT_VEHICLE_IDENTITY = {
-    "preset": "EE",
-    "initials": "EE",
-    "color": VEHICLE_PRESETS["EE"],
-}
+class MileageStore:
+    """Small SQLite ledger. Set MILEAGE_DB_PATH to a mounted Render disk for server persistence."""
+
+    def __init__(self, path: Path):
+        self.path = path
+        self.available = False
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with sqlite3.connect(path) as conn:
+                conn.execute("CREATE TABLE IF NOT EXISTS mileage (room TEXT PRIMARY KEY, payload TEXT NOT NULL, updated_ms INTEGER NOT NULL)")
+            self.available = True
+        except OSError:
+            pass
+
+    def load(self, room: str) -> dict[str, Any] | None:
+        if not self.available:
+            return None
+        try:
+            with sqlite3.connect(self.path) as conn:
+                row = conn.execute("SELECT payload FROM mileage WHERE room=?", (room,)).fetchone()
+            return json.loads(row[0]) if row else None
+        except (sqlite3.Error, json.JSONDecodeError):
+            return None
+
+    def save(self, room: str, payload: dict[str, Any]) -> None:
+        if not self.available:
+            return
+        try:
+            with sqlite3.connect(self.path) as conn:
+                conn.execute(
+                    "INSERT INTO mileage(room,payload,updated_ms) VALUES(?,?,?) ON CONFLICT(room) DO UPDATE SET payload=excluded.payload,updated_ms=excluded.updated_ms",
+                    (room, json.dumps(payload, separators=(",", ":")), now_ms()),
+                )
+        except sqlite3.Error:
+            return
+
+
+MILEAGE_STORE = MileageStore(MILEAGE_DB_PATH)
 
 
 @dataclass
@@ -189,47 +277,121 @@ class RoomState:
     event_order: deque[str] = field(default_factory=deque)
     monitoring: dict[str, Any] = field(default_factory=lambda: dict(DEFAULT_MONITORING))
     service: dict[str, Any] = field(default_factory=lambda: dict(DEFAULT_SERVICE))
-    vehicle_identity: dict[str, str] = field(default_factory=lambda: dict(DEFAULT_VEHICLE_IDENTITY))
     service_inside: bool | None = None
     service_candidate: bool | None = None
     service_candidate_since_ms: int | None = None
+    identity: dict[str, str] = field(default_factory=lambda: dict(DEFAULT_IDENTITY))
+    stages: dict[str, StageRecord] = field(default_factory=dict)
+    stage_order: list[str] = field(default_factory=list)
+    proximity_inside: set[str] = field(default_factory=set)
+    selected_stage_id: str | None = None
+    stop_car: StopCarState | None = None
+    trip_distance_m: float = 0.0
+    trip_started_ms: int = field(default_factory=now_ms)
+    recorded_total_m: float = 0.0
+    mileage_records: list[MileageRecord] = field(default_factory=list)
+    ledger_restored: bool = False
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
+    def __post_init__(self) -> None:
+        saved = MILEAGE_STORE.load(self.name)
+        if saved:
+            self.restore_ledger(saved, allow_older=True)
+
     def session_summaries(self) -> list[dict[str, Any]]:
-        previous = [session.summary(False) for session in reversed(self.history)]
-        return [self.current.summary(True), *previous]
+        return [self.current.summary(True), *[s.summary(False) for s in reversed(self.history)]]
 
     def find_session(self, session_id: str) -> SessionRecord | None:
         if self.current.id == session_id:
             return self.current
         return next((item for item in self.history if item.id == session_id), None)
 
-    def start_new_session(self) -> SessionRecord:
+    def today_m(self) -> float:
+        today = date_key(now_ms())
+        return sum(r.distance_m for r in self.mileage_records if r.date == today) + self.current.daily_m.get(today, 0.0)
+
+    def mileage_payload(self) -> dict[str, Any]:
+        return {
+            "trip_m": round(self.trip_distance_m, 2), "trip_started_ms": self.trip_started_ms,
+            "session_m": round(self.current.distance_m, 2), "session_name": self.current.name,
+            "session_started_ms": self.current.started_ms, "today_m": round(self.today_m(), 2),
+            "current_daily_m": self.current.daily_m,
+            "total_m": round(self.recorded_total_m, 2),
+            "records": [r.wire() for r in self.mileage_records], "updated_ms": now_ms(),
+            "storage": "sqlite+browser" if MILEAGE_STORE.available else "browser-backup",
+        }
+
+    def persist(self) -> None:
+        MILEAGE_STORE.save(self.name, self.mileage_payload())
+
+    def restore_ledger(self, data: dict[str, Any], *, allow_older: bool = False) -> None:
+        try:
+            total = max(0.0, float(data.get("total_m", 0)))
+            records = []
+            for raw in data.get("records", [])[:5000]:
+                records.append(MileageRecord(
+                    id=str(raw["id"]), session_id=str(raw.get("session_id", "restored")),
+                    date=str(raw["date"]), name=str(raw.get("name", "Session"))[:80],
+                    stage_name=(str(raw["stage_name"])[:80] if raw.get("stage_name") else None),
+                    started_ms=int(raw.get("started_ms", 0)), ended_ms=int(raw.get("ended_ms", 0)),
+                    distance_m=max(0.0, float(raw.get("distance_m", 0))),
+                    duration_ms=max(0, int(raw.get("duration_ms", 0))),
+                    max_speed_mps=max(0.0, float(raw.get("max_speed_mps", 0))),
+                    included=bool(raw.get("included", True)),
+                ))
+        except (KeyError, TypeError, ValueError):
+            return
+        if allow_older or total >= self.recorded_total_m:
+            self.recorded_total_m = total
+            self.mileage_records = records
+            self.trip_distance_m = max(0.0, float(data.get("trip_m", 0)))
+            self.trip_started_ms = int(data.get("trip_started_ms", now_ms()))
+            self.current.name = str(data.get("session_name", "Restored session"))[:80]
+            self.current.started_ms = int(data.get("session_started_ms", now_ms()))
+            self.current.distance_m = max(0.0, float(data.get("session_m", 0)))
+            daily = data.get("current_daily_m")
+            if isinstance(daily, dict):
+                self.current.daily_m = {str(day): max(0.0, float(distance)) for day, distance in daily.items()}
+            self.ledger_restored = True
+
+    def close_current_session(self) -> None:
+        stamp = now_ms()
         old = self.current
+        old.ended_ms = stamp
         if old.points:
-            old.ended_ms = now_ms()
             self.history.append(old)
-        self.current = SessionRecord()
+        stage_name = self.stages.get(self.selected_stage_id).name if self.selected_stage_id in self.stages else None
+        for day, distance in old.daily_m.items():
+            if distance <= 0:
+                continue
+            self.mileage_records.append(MileageRecord(
+                id=new_id("mileage"), session_id=old.id, date=day, name=old.name,
+                stage_name=stage_name, started_ms=old.started_ms, ended_ms=stamp,
+                distance_m=round(distance, 2), duration_ms=max(0, stamp - old.started_ms),
+                max_speed_mps=old.max_speed_mps,
+            ))
+        self.mileage_records = self.mileage_records[-5000:]
+
+    def start_new_session(self, name: str) -> SessionRecord:
+        self.close_current_session()
+        self.current = SessionRecord(name=name[:80])
+        self.trip_distance_m = 0.0
+        self.trip_started_ms = now_ms()
         self.last_raw = None
-        self.last_gps_received_ms = None
-        # ZERO is a clean live-session boundary.  Preserve configuration and
-        # route history, but never carry alerts or client delivery IDs into it.
-        self.events.clear()
-        self.event_order.clear()
-        self.recent_client_ids.clear()
-        self.service_candidate = None
-        self.service_candidate_since_ms = None
+        self.persist()
         return self.current
 
     def add_event(self, event: EventRecord) -> None:
         self.events[event.id] = event
         self.event_order.append(event.id)
         while len(self.event_order) > EVENT_LIMIT:
-            old_id = self.event_order.popleft()
-            self.events.pop(old_id, None)
+            self.events.pop(self.event_order.popleft(), None)
 
     def event_list(self) -> list[dict[str, Any]]:
-        return [self.events[event_id].wire() for event_id in reversed(self.event_order) if event_id in self.events]
+        return [self.events[eid].wire() for eid in reversed(self.event_order) if eid in self.events]
+
+    def stage_list(self) -> list[dict[str, Any]]:
+        return [self.stages[sid].wire() for sid in self.stage_order if sid in self.stages]
 
 
 ROOMS: dict[str, RoomState] = {}
@@ -243,9 +405,7 @@ def safe_room(value: Any) -> str | None:
     if not isinstance(value, str):
         return None
     room = value.strip()
-    if not room or len(room) > 64 or not all(ch.isalnum() or ch in "-_." for ch in room):
-        return None
-    return room
+    return room if room and len(room) <= 64 and all(c.isalnum() or c in "-_." for c in room) else None
 
 
 def safe_id(value: Any) -> str | None:
@@ -253,132 +413,81 @@ def safe_id(value: Any) -> str | None:
 
 
 def normalize_position(payload: dict[str, Any], received_ms: int) -> dict[str, Any]:
-    lat = finite_number(payload.get("lat"))
-    lon = finite_number(payload.get("lon"))
-    accuracy = finite_number(payload.get("accuracy"))
+    lat = bounded_number(payload.get("lat"), -90, 90, "latitude")
+    lon = bounded_number(payload.get("lon"), -180, 180, "longitude")
+    accuracy = bounded_number(payload.get("accuracy"), 0, 100_000, "accuracy")
     speed = finite_number(payload.get("speed_mps"), optional=True)
     heading = finite_number(payload.get("heading"), optional=True)
     altitude = finite_number(payload.get("altitude"), optional=True)
-    gps_time = finite_number(payload.get("gps_time_ms"), optional=True)
-    battery = finite_number(payload.get("battery_pct"), optional=True)
-    noise = finite_number(payload.get("noise_dbfs"), optional=True)
-    accel = finite_number(payload.get("accel_g"), optional=True)
-
-    assert lat is not None and lon is not None and accuracy is not None
-    if not -90 <= lat <= 90 or not -180 <= lon <= 180:
-        raise ValueError("coordinates are out of range")
-    if not 0 <= accuracy <= 10_000:
-        raise ValueError("accuracy is out of range")
-    if speed is not None and speed < 0:
-        speed = 0.0
-    if heading is not None:
-        heading %= 360
-    if battery is not None and not 0 <= battery <= 100:
-        battery = None
-    if noise is not None and not -160 <= noise <= 20:
-        noise = None
-    if accel is not None and not 0 <= accel <= 50:
-        accel = None
-
+    gps_time = payload.get("gps_time_ms")
+    if not isinstance(gps_time, int) or gps_time <= 0:
+        gps_time = received_ms
     return {
-        "lat": lat,
-        "lon": lon,
-        "accuracy": accuracy,
-        "speed_mps": speed,
-        "heading": heading,
-        "altitude": altitude,
-        "gps_time_ms": int(gps_time if gps_time is not None else received_ms),
-        "received_ms": received_ms,
-        "battery_pct": battery,
-        "noise_dbfs": noise,
+        "lat": lat, "lon": lon, "accuracy": accuracy,
+        "speed_mps": max(0.0, speed) if speed is not None else None,
+        "heading": heading % 360 if heading is not None else None,
+        "altitude": altitude, "gps_time_ms": gps_time, "received_ms": received_ms,
+        "battery_pct": bounded_number(payload["battery_pct"], 0, 100, "battery") if payload.get("battery_pct") is not None else None,
+        "noise_dbfs": bounded_number(payload["noise_dbfs"], -160, 0, "noise") if payload.get("noise_dbfs") is not None else None,
         "noise_active": payload.get("noise_active") if isinstance(payload.get("noise_active"), bool) else None,
-        "accel_g": accel,
+        "accel_g": bounded_number(payload["accel_g"], 0, 50, "acceleration") if payload.get("accel_g") is not None else None,
         "motion_active": payload.get("motion_active") if isinstance(payload.get("motion_active"), bool) else None,
     }
 
 
 def add_position(room: RoomState, payload: dict[str, Any]) -> tuple[bool, str, TrackPoint | None]:
-    """Validate/filter a GPS update while preserving freshness and telemetry."""
     received = now_ms()
     raw = normalize_position(payload, received)
-    room.last_gps_received_ms = received
     room.last_raw = raw
-
     if raw["accuracy"] > MAX_ACCURACY_M:
-        return False, "poor_accuracy", room.current.latest
-
-    previous = room.current.latest
-    if previous is not None:
-        distance = haversine_m(previous.lat, previous.lon, raw["lat"], raw["lon"])
-        reported_speed = raw["speed_mps"] or 0.0
-        stationary_radius = max(3.0, min(12.0, raw["accuracy"] * 0.65))
-        if distance < stationary_radius and reported_speed < STATIONARY_SPEED_MPS:
-            return False, "stationary_drift", previous
-        elapsed_s = max(0.25, (received - previous.received_ms) / 1000)
-        implied_speed = distance / elapsed_s
-        jump_floor = max(100.0, previous.accuracy + raw["accuracy"])
-        if distance > jump_floor and implied_speed > MAX_PLAUSIBLE_SPEED_MPS:
-            return False, "implausible_jump", previous
-    else:
-        distance = 0.0
-
-    session = room.current
-    point = TrackPoint(seq=session.next_seq, **raw)
-    session.next_seq += 1
-    session.points.append(point)
-    session.distance_m += distance
-    session.max_speed_mps = max(session.max_speed_mps, point.speed_mps or 0.0)
+        return False, "poor_accuracy", None
+    latest = room.current.latest
+    distance = 0.0
+    if latest:
+        elapsed = max(0.001, (raw["gps_time_ms"] - latest.gps_time_ms) / 1000)
+        distance = haversine_m(latest.lat, latest.lon, raw["lat"], raw["lon"])
+        if distance / elapsed > MAX_PLAUSIBLE_SPEED_MPS:
+            return False, "implausible_jump", None
+        if distance < max(2.0, raw["accuracy"] * 0.35) and (raw["speed_mps"] or 0) < STATIONARY_SPEED_MPS:
+            distance = 0.0
+    point = TrackPoint(seq=room.current.next_seq, **raw)
+    room.current.next_seq += 1
+    room.current.points.append(point)
+    room.current.distance_m += distance
+    room.current.max_speed_mps = max(room.current.max_speed_mps, point.speed_mps or 0.0)
+    day = date_key(point.gps_time_ms)
+    room.current.daily_m[day] = room.current.daily_m.get(day, 0.0) + distance
+    room.trip_distance_m += distance
+    room.recorded_total_m += distance
+    room.last_gps_received_ms = received
+    room.persist()
     return True, "accepted", point
 
 
 def event_snapshot(room: RoomState) -> dict[str, float | None]:
-    raw = room.last_raw or {}
-    return {
-        "lat": raw.get("lat"),
-        "lon": raw.get("lon"),
-        "speed_mps": raw.get("speed_mps"),
-    }
+    p = room.current.latest
+    return {"lat": p.lat if p else None, "lon": p.lon if p else None, "speed_mps": p.speed_mps if p else None}
 
 
 def make_event(room: RoomState, kind: str, source: str, *, event_id: str | None = None, detail: str | None = None) -> EventRecord:
-    snapshot = event_snapshot(room)
-    event = EventRecord(
-        id=event_id or f"{kind}-{now_ms()}-{uuid.uuid4().hex[:8]}",
-        kind=kind,
-        created_ms=now_ms(),
-        source=source,
-        lat=snapshot["lat"],
-        lon=snapshot["lon"],
-        speed_mps=snapshot["speed_mps"],
-        detail=(detail[:200] if isinstance(detail, str) else None),
-        delivered_ms=now_ms(),
-    )
+    event = EventRecord(id=event_id or new_id("event"), kind=kind, created_ms=now_ms(), source=source, detail=detail, **event_snapshot(room))
     room.add_event(event)
     return event
 
 
 def evaluate_service(room: RoomState) -> EventRecord | None:
-    raw = room.last_raw
-    cfg = room.service
-    if raw is None or cfg.get("lat") is None or cfg.get("lon") is None:
+    p, cfg = room.current.latest, room.service
+    if p is None or cfg["lat"] is None:
         return None
-    distance = haversine_m(raw["lat"], raw["lon"], cfg["lat"], cfg["lon"])
+    distance = haversine_m(p.lat, p.lon, cfg["lat"], cfg["lon"])
     radius = cfg["diameter_m"] / 2
-    hysteresis = cfg["hysteresis_m"]
-    if room.service_inside is True:
-        observed = distance <= radius + hysteresis
-    elif room.service_inside is False:
-        observed = distance < max(0.5, radius - hysteresis)
-    else:
-        observed = distance <= radius
-
+    threshold = radius + (cfg["hysteresis_m"] if room.service_inside is True else -cfg["hysteresis_m"])
+    observed = distance <= max(0, threshold)
     stamp = now_ms()
     if observed != room.service_candidate:
-        room.service_candidate = observed
-        room.service_candidate_since_ms = stamp
+        room.service_candidate, room.service_candidate_since_ms = observed, stamp
         return None
-    confirmed_for = stamp - (room.service_candidate_since_ms or stamp)
-    if confirmed_for < int(cfg["confirm_seconds"] * 1000):
+    if stamp - (room.service_candidate_since_ms or stamp) < cfg["confirm_seconds"] * 1000:
         return None
     if room.service_inside is None:
         room.service_inside = observed
@@ -389,84 +498,77 @@ def evaluate_service(room: RoomState) -> EventRecord | None:
     return make_event(room, "service_arrival" if observed else "service_departure", "server")
 
 
+def evaluate_stage_proximity(room: RoomState) -> list[EventRecord]:
+    p = room.current.latest
+    if p is None:
+        return []
+    created: list[EventRecord] = []
+    for stage in room.stages.values():
+        for endpoint, enabled, threshold, coord in (
+            ("start", stage.start_enabled, stage.start_distance_m, stage.coords[0]),
+            ("finish", stage.finish_enabled, stage.finish_distance_m, stage.coords[-1]),
+        ):
+            key = f"{stage.id}:{endpoint}"
+            distance = haversine_m(p.lat, p.lon, coord[0], coord[1])
+            if enabled and distance <= threshold and key not in room.proximity_inside:
+                room.proximity_inside.add(key)
+                created.append(make_event(room, f"stage_{endpoint}_approach", "server", detail=f"{stage.name} · {round(distance)} m"))
+            elif distance > threshold + max(25.0, threshold * 0.15):
+                room.proximity_inside.discard(key)
+    return created
+
+
 async def send_json(ws: web.WebSocketResponse, payload: dict[str, Any]) -> bool:
     if ws.closed:
         return False
     try:
-        await ws.send_str(json.dumps(payload, separators=(",", ":")))
+        await ws.send_json(payload)
         return True
-    except (ConnectionError, RuntimeError):
+    except (ConnectionResetError, RuntimeError):
         return False
 
 
 async def broadcast(sockets: set[web.WebSocketResponse], payload: dict[str, Any]) -> None:
-    targets = list(sockets)
-    if not targets:
-        return
-    results = await asyncio.gather(*(send_json(ws, payload) for ws in targets), return_exceptions=True)
-    for ws, result in zip(targets, results):
-        if result is False or isinstance(result, Exception):
-            sockets.discard(ws)
+    dead = [ws for ws in list(sockets) if not await send_json(ws, payload)]
+    for ws in dead:
+        sockets.discard(ws)
 
 
 def room_state_payload(room: RoomState) -> dict[str, Any]:
     return {
-        "type": "room_state",
-        "server_time_ms": now_ms(),
-        "session": room.current.summary(True),
-        "sessions": room.session_summaries(),
-        "tracker_online": bool(room.trackers),
+        "type": "room_state", "room": room.name, "session": room.current.summary(True),
+        "sessions": room.session_summaries(), "events": room.event_list(),
         "last_gps_received_ms": room.last_gps_received_ms,
-        "latest": room.current.latest.wire() if room.current.latest else room.last_raw,
-        "events": room.event_list(),
-        "monitoring": room.monitoring,
-        "service": room.service,
-        "service_inside": room.service_inside,
-        "vehicle_identity": room.vehicle_identity,
+        "monitoring": room.monitoring, "service": room.service, "service_inside": room.service_inside,
+        "identity": room.identity, "stages": room.stage_list(), "selected_stage_id": room.selected_stage_id,
+        "stop_car": room.stop_car.wire() if room.stop_car else None,
+        "mileage": room.mileage_payload(), "tracker_online": bool(room.trackers),
     }
 
 
 async def send_session_points(ws: web.WebSocketResponse, session: SessionRecord, *, message_prefix: str, after_seq: int = 0) -> None:
-    points = [point for point in session.points if point.seq > after_seq]
-    first_available = session.points[0].seq if session.points else 1
-    await send_json(ws, {
-        "type": f"{message_prefix}_begin",
-        "session": session.summary(session.ended_ms is None),
-        "after_seq": after_seq,
-        "truncated": bool(after_seq and after_seq < first_available - 1),
-        "point_count": len(points),
-    })
-    for index in range(0, len(points), SYNC_CHUNK_SIZE):
-        await send_json(ws, {
-            "type": f"{message_prefix}_points",
-            "session_id": session.id,
-            "points": [point.wire() for point in points[index:index + SYNC_CHUNK_SIZE]],
-        })
-    await send_json(ws, {
-        "type": f"{message_prefix}_end",
-        "session": session.summary(session.ended_ms is None),
-        "last_seq": session.latest.seq if session.latest else 0,
-    })
+    points = [p for p in session.points if p.seq > after_seq]
+    await send_json(ws, {"type": f"{message_prefix}_begin", "session": session.summary(session.ended_ms is None), "first_available_seq": session.points[0].seq if session.points else 1})
+    for offset in range(0, len(points), SYNC_CHUNK_SIZE):
+        await send_json(ws, {"type": f"{message_prefix}_points", "session_id": session.id, "points": [p.wire() for p in points[offset:offset + SYNC_CHUNK_SIZE]]})
+    await send_json(ws, {"type": f"{message_prefix}_end", "session": session.summary(session.ended_ms is None), "last_seq": session.latest.seq if session.latest else 0})
 
 
 async def send_sync(ws: web.WebSocketResponse, room: RoomState, request: dict[str, Any]) -> None:
-    requested_session = request.get("session_id")
-    after_seq = request.get("after_seq", 0)
-    if not isinstance(after_seq, int) or after_seq < 0 or requested_session != room.current.id:
-        after_seq = 0
+    requested, after = request.get("session_id"), request.get("after_seq", 0)
+    if not isinstance(after, int) or after < 0 or requested != room.current.id:
+        after = 0
     await send_json(ws, room_state_payload(room))
-    await send_session_points(ws, room.current, message_prefix="sync", after_seq=after_seq)
+    await send_session_points(ws, room.current, message_prefix="sync", after_seq=after)
 
 
 async def handle_tracker_event(ws: web.WebSocketResponse, room: RoomState, data: dict[str, Any]) -> None:
-    event_id = safe_id(data.get("event_id"))
-    kind = data.get("kind")
-    allowed = {"crew_sos", "crew_ok", "possible_incident"}
-    if event_id is None or kind not in allowed:
+    event_id, kind = safe_id(data.get("event_id")), data.get("kind")
+    if event_id is None or kind not in {"crew_sos", "crew_ok", "possible_incident"}:
         await send_json(ws, {"type": "event_delivery", "event_id": data.get("event_id"), "delivered": False, "reason": "invalid_event"})
         return
     existing = room.events.get(event_id)
-    if existing is not None:
+    if existing:
         await send_json(ws, {"type": "event_delivery", "event_id": event_id, "delivered": True, "duplicate": True, "server_time_ms": now_ms()})
         if existing.acknowledged_ms:
             await send_json(ws, {"type": "team_acknowledgement", "event": existing.wire()})
@@ -474,15 +576,6 @@ async def handle_tracker_event(ws: web.WebSocketResponse, room: RoomState, data:
     event = make_event(room, kind, "crew" if kind != "possible_incident" else "automatic", event_id=event_id, detail=data.get("detail"))
     await send_json(ws, {"type": "event_delivery", "event_id": event_id, "delivered": True, "duplicate": False, "server_time_ms": now_ms()})
     await broadcast(room.viewers, {"type": "event_created", "event": event.wire()})
-    if kind in {"crew_sos", "crew_ok"}:
-        # A crew response answers the newest outstanding status request.  The
-        # phone also clears its orange request panel after a short delay.
-        for old_id in reversed(room.event_order):
-            request = room.events.get(old_id)
-            if request and request.kind == "status_request" and request.resolved_ms is None:
-                request.resolved_ms = now_ms()
-                await broadcast(room.viewers, {"type": "event_updated", "event": request.wire(), "action": "answered"})
-                break
 
 
 async def handle_tracker_message(ws: web.WebSocketResponse, room: RoomState, data: dict[str, Any]) -> None:
@@ -490,24 +583,30 @@ async def handle_tracker_message(ws: web.WebSocketResponse, room: RoomState, dat
     if kind == "crew_event":
         await handle_tracker_event(ws, room, data)
         return
+    if kind in {"stop_car_delivery", "stop_car_crew_ack"}:
+        if room.stop_car and data.get("command_id") == room.stop_car.id:
+            stamp = now_ms()
+            if kind == "stop_car_delivery" and room.stop_car.delivered_ms is None:
+                room.stop_car.delivered_ms = stamp
+            if kind == "stop_car_crew_ack" and room.stop_car.crew_ack_ms is None:
+                room.stop_car.crew_ack_ms = stamp
+            await broadcast(room.viewers, {"type": "stop_car_updated", "stop_car": room.stop_car.wire()})
+            await send_json(ws, {"type": "stop_car_updated", "stop_car": room.stop_car.wire()})
+        return
     if kind != "position":
         await send_json(ws, {"type": "error", "message": "unsupported tracker message"})
         return
-
     client_id = safe_id(data.get("client_id"))
     if client_id and client_id in room.recent_client_ids:
-        old_session_id, old_seq, old_accepted, old_reason = room.recent_client_ids[client_id]
-        await send_json(ws, {
-            "type": "position_ack", "client_id": client_id, "accepted": old_accepted,
-            "reason": f"duplicate_{old_reason}", "server_time_ms": now_ms(),
-            "session_id": old_session_id, "seq": old_seq,
-        })
+        sid, seq, accepted, reason = room.recent_client_ids[client_id]
+        await send_json(ws, {"type": "position_ack", "client_id": client_id, "accepted": accepted, "reason": f"duplicate_{reason}", "server_time_ms": now_ms(), "session_id": sid, "seq": seq})
         return
     try:
         async with room.lock:
             accepted, reason, point = add_position(room, data)
-            session_summary = room.current.summary(True)
+            summary = room.current.summary(True)
             service_event = evaluate_service(room)
+            stage_events = evaluate_stage_proximity(room)
             if client_id:
                 room.recent_client_ids[client_id] = (room.current.id, point.seq if point else 0, accepted, reason)
                 if len(room.recent_client_ids) > 10_000:
@@ -515,32 +614,19 @@ async def handle_tracker_message(ws: web.WebSocketResponse, room: RoomState, dat
     except (ValueError, TypeError) as exc:
         await send_json(ws, {"type": "position_ack", "client_id": client_id, "accepted": False, "reason": str(exc)})
         return
-
-    await send_json(ws, {
-        "type": "position_ack", "client_id": client_id, "accepted": accepted, "reason": reason,
-        "server_time_ms": now_ms(), "session_id": room.current.id, "seq": point.seq if point else 0,
-    })
-    if accepted and point is not None:
-        payload = {"type": "position", "session_id": room.current.id, "point": point.wire(), "session": session_summary, "last_gps_received_ms": room.last_gps_received_ms}
+    await send_json(ws, {"type": "position_ack", "client_id": client_id, "accepted": accepted, "reason": reason, "server_time_ms": now_ms(), "session_id": room.current.id, "seq": point.seq if point else 0, "mileage": room.mileage_payload()})
+    if accepted and point:
+        payload = {"type": "position", "session_id": room.current.id, "point": point.wire(), "session": summary, "last_gps_received_ms": room.last_gps_received_ms, "mileage": room.mileage_payload()}
     else:
         raw = room.last_raw or {}
-        payload = {
-            "type": "telemetry", "session_id": room.current.id, "accepted": False,
-            "filter_reason": reason, "last_gps_received_ms": room.last_gps_received_ms,
-            "speed_mps": raw.get("speed_mps"), "accuracy": raw.get("accuracy"),
-            "gps_time_ms": raw.get("gps_time_ms"), "battery_pct": raw.get("battery_pct"),
-            "noise_dbfs": raw.get("noise_dbfs"), "noise_active": raw.get("noise_active"),
-            "accel_g": raw.get("accel_g"), "motion_active": raw.get("motion_active"),
-            "session": session_summary,
-        }
+        payload = {"type": "telemetry", "session_id": room.current.id, "accepted": False, "filter_reason": reason, "last_gps_received_ms": room.last_gps_received_ms, "speed_mps": raw.get("speed_mps"), "accuracy": raw.get("accuracy"), "gps_time_ms": raw.get("gps_time_ms"), "battery_pct": raw.get("battery_pct"), "noise_dbfs": raw.get("noise_dbfs"), "noise_active": raw.get("noise_active"), "accel_g": raw.get("accel_g"), "motion_active": raw.get("motion_active"), "session": summary, "mileage": room.mileage_payload()}
     await broadcast(room.viewers, payload)
-    if service_event:
-        await broadcast(room.viewers, {"type": "event_created", "event": service_event.wire()})
-        await broadcast(room.trackers, {"type": "event_created", "event": service_event.wire()})
+    for event in ([service_event] if service_event else []) + stage_events:
+        await broadcast(room.viewers, {"type": "event_created", "event": event.wire()})
+        await broadcast(room.trackers, {"type": "event_created", "event": event.wire()})
 
 
 def update_monitoring(room: RoomState, data: dict[str, Any]) -> None:
-    current = room.monitoring
     updates = data.get("monitoring")
     if not isinstance(updates, dict):
         raise ValueError("monitoring settings required")
@@ -548,16 +634,10 @@ def update_monitoring(room: RoomState, data: dict[str, Any]) -> None:
         if key in updates:
             if not isinstance(updates[key], bool):
                 raise ValueError(f"{key} must be boolean")
-            current[key] = updates[key]
-    bounds = {
-        "noise_threshold_dbfs": (-100, -5),
-        "noise_duration_ms": (250, 15000),
-        "incident_threshold_g": (1.1, 10),
-        "incident_cooldown_ms": (5000, 300000),
-    }
-    for key, (low, high) in bounds.items():
+            room.monitoring[key] = updates[key]
+    for key, (low, high) in {"noise_threshold_dbfs": (-100, -5), "noise_duration_ms": (250, 15000), "incident_threshold_g": (1.1, 10), "incident_cooldown_ms": (5000, 300000)}.items():
         if key in updates:
-            current[key] = bounded_number(updates[key], low, high, key)
+            room.monitoring[key] = bounded_number(updates[key], low, high, key)
 
 
 def update_service(room: RoomState, data: dict[str, Any]) -> None:
@@ -567,60 +647,51 @@ def update_service(room: RoomState, data: dict[str, Any]) -> None:
     if service.get("clear") is True:
         room.service = dict(DEFAULT_SERVICE)
     else:
-        lat = bounded_number(service.get("lat"), -90, 90, "service latitude")
-        lon = bounded_number(service.get("lon"), -180, 180, "service longitude")
         room.service = {
-            "lat": lat,
-            "lon": lon,
+            "lat": bounded_number(service.get("lat"), -90, 90, "service latitude"),
+            "lon": bounded_number(service.get("lon"), -180, 180, "service longitude"),
             "diameter_m": bounded_number(service.get("diameter_m", room.service["diameter_m"]), 5, 1000, "service diameter"),
             "confirm_seconds": bounded_number(service.get("confirm_seconds", room.service["confirm_seconds"]), 0, 30, "service confirmation"),
             "hysteresis_m": bounded_number(service.get("hysteresis_m", room.service["hysteresis_m"]), 0, 100, "service hysteresis"),
         }
-    room.service_inside = None
-    room.service_candidate = None
+    room.service_inside = room.service_candidate = None
     room.service_candidate_since_ms = None
 
 
-def update_vehicle_identity(room: RoomState, data: dict[str, Any]) -> None:
-    identity = data.get("vehicle_identity")
-    if not isinstance(identity, dict):
-        raise ValueError("vehicle identity required")
-    preset = str(identity.get("preset", "")).strip().upper()
-    if preset not in VEHICLE_PRESETS:
-        raise ValueError("invalid vehicle preset")
-    if preset == "CUSTOM":
-        initials = str(identity.get("initials", "")).strip().upper()
-        if not re.fullmatch(r"[A-Z0-9]{1,4}", initials):
-            raise ValueError("custom initials must contain 1-4 letters or numbers")
-    else:
-        initials = preset
-    room.vehicle_identity = {
-        "preset": preset,
-        "initials": initials,
-        "color": VEHICLE_PRESETS[preset],
-    }
+def validate_stage(raw: dict[str, Any], filename: str) -> StageRecord:
+    coords_raw = raw.get("coords")
+    if not isinstance(coords_raw, list) or len(coords_raw) < 2:
+        raise ValueError("stage route needs at least two points")
+    coords: list[list[float]] = []
+    step = max(1, math.ceil(len(coords_raw) / MAX_STAGE_POINTS))
+    for item in coords_raw[::step]:
+        if not isinstance(item, list) or len(item) < 2:
+            continue
+        coords.append([bounded_number(item[0], -90, 90, "stage latitude"), bounded_number(item[1], -180, 180, "stage longitude")])
+    if len(coords) < 2:
+        raise ValueError("stage route is invalid")
+    return StageRecord(
+        id=new_id("stage"), name=str(raw.get("name") or Path(filename).stem)[:80], filename=filename[:160],
+        coords=coords, length_m=route_length_m(coords), visible=bool(raw.get("visible", True)),
+        start_enabled=bool(raw.get("start_enabled", True)), start_distance_m=bounded_number(raw.get("start_distance_m", 200), 10, 10_000, "start distance"),
+        finish_enabled=bool(raw.get("finish_enabled", True)), finish_distance_m=bounded_number(raw.get("finish_distance_m", 200), 10, 10_000, "finish distance"),
+    )
 
 
-async def handle_event_action(ws: web.WebSocketResponse, room: RoomState, data: dict[str, Any]) -> None:
-    event_id = safe_id(data.get("event_id"))
+async def handle_event_action(room: RoomState, data: dict[str, Any]) -> None:
+    event = room.events.get(safe_id(data.get("event_id")) or "")
     action = data.get("action")
-    event = room.events.get(event_id or "")
     if event is None or action not in {"acknowledge", "mute", "resolve", "delete_marker"}:
-        await send_json(ws, {"type": "error", "message": "invalid event action"})
-        return
+        raise ValueError("invalid event action")
     stamp = now_ms()
     if action == "acknowledge" and event.acknowledged_ms is None:
-        event.acknowledged_ms = stamp
-        event.acknowledged_by = "team"
+        event.acknowledged_ms, event.acknowledged_by = stamp, "team"
     elif action == "mute" and event.muted_ms is None:
         event.muted_ms = stamp
     elif action == "resolve" and event.resolved_ms is None:
         event.resolved_ms = stamp
-    elif action == "delete_marker" and event.marker_deleted_ms is None:
-        if event.kind not in {"crew_sos", "possible_incident"}:
-            await send_json(ws, {"type": "error", "message": "event has no incident marker"})
-            return
-        event.marker_deleted_ms = stamp
+    elif action == "delete_marker":
+        event.lat = event.lon = None
     payload = {"type": "event_updated", "event": event.wire(), "action": action}
     await broadcast(room.viewers, payload)
     await broadcast(room.trackers, payload)
@@ -630,115 +701,240 @@ async def handle_event_action(ws: web.WebSocketResponse, room: RoomState, data: 
 
 async def handle_viewer_message(ws: web.WebSocketResponse, room: RoomState, data: dict[str, Any]) -> None:
     kind = data.get("type")
-    if kind == "sync_request":
-        await send_sync(ws, room, data)
-    elif kind == "list_sessions":
-        await send_json(ws, room_state_payload(room))
-    elif kind == "load_session":
-        session_id = data.get("session_id")
-        session = room.find_session(session_id) if isinstance(session_id, str) else None
-        if session is None:
-            await send_json(ws, {"type": "error", "message": "session not found"})
-        else:
-            await send_session_points(ws, session, message_prefix="session", after_seq=0)
-    elif kind == "new_session":
-        async with room.lock:
-            room.start_new_session()
-            payload = room_state_payload(room)
-        await broadcast(room.viewers, {**payload, "type": "session_started"})
-        await broadcast(room.trackers, {**payload, "type": "session_started"})
-    elif kind == "event_action":
-        await handle_event_action(ws, room, data)
-    elif kind == "request_status":
-        event = make_event(room, "status_request", "team")
-        await broadcast(room.viewers, {"type": "event_created", "event": event.wire()})
-        await broadcast(room.trackers, {"type": "control_message", "control": "request_status", "event": event.wire()})
-    elif kind == "monitoring_update":
-        try:
+    try:
+        if kind == "sync_request":
+            await send_sync(ws, room, data); return
+        if kind == "list_sessions":
+            await send_json(ws, room_state_payload(room)); return
+        if kind == "load_session":
+            session = room.find_session(data.get("session_id")) if isinstance(data.get("session_id"), str) else None
+            if session is None: raise ValueError("session not found")
+            await send_session_points(ws, session, message_prefix="session", after_seq=0); return
+        if kind == "zero_trip":
+            room.trip_distance_m, room.trip_started_ms = 0.0, now_ms(); room.persist()
+        elif kind == "new_session":
+            name = str(data.get("name", "")).strip()
+            if not name: raise ValueError("session name is required")
+            async with room.lock: room.start_new_session(name)
+            await broadcast(room.viewers, {**room_state_payload(room), "type": "session_started"})
+            await broadcast(room.trackers, {**room_state_payload(room), "type": "session_started"}); return
+        elif kind == "event_action":
+            await handle_event_action(room, data); return
+        elif kind == "request_status":
+            event = make_event(room, "status_request", "team")
+            await broadcast(room.viewers, {"type": "event_created", "event": event.wire()})
+            await broadcast(room.trackers, {"type": "control_message", "control": "request_status", "event": event.wire()}); return
+        elif kind == "monitoring_update":
             update_monitoring(room, data)
-        except ValueError as exc:
-            await send_json(ws, {"type": "error", "message": str(exc)})
-            return
-        payload = {"type": "monitoring_updated", "monitoring": room.monitoring}
-        await broadcast(room.viewers, payload)
-        await broadcast(room.trackers, payload)
-    elif kind == "service_update":
-        try:
+            await broadcast(room.viewers, {"type": "monitoring_updated", "monitoring": room.monitoring})
+            await broadcast(room.trackers, {"type": "monitoring_updated", "monitoring": room.monitoring}); return
+        elif kind == "service_update":
             update_service(room, data)
-        except ValueError as exc:
-            await send_json(ws, {"type": "error", "message": str(exc)})
-            return
-        payload = {"type": "service_updated", "service": room.service, "service_inside": room.service_inside}
-        await broadcast(room.viewers, payload)
-        await broadcast(room.trackers, payload)
-    elif kind == "vehicle_identity_update":
-        try:
-            update_vehicle_identity(room, data)
-        except ValueError as exc:
-            await send_json(ws, {"type": "error", "message": str(exc)})
-            return
-        payload = {"type": "vehicle_identity_updated", "vehicle_identity": room.vehicle_identity}
-        await broadcast(room.viewers, payload)
-        await broadcast(room.trackers, payload)
-    else:
-        await send_json(ws, {"type": "error", "message": "unsupported viewer message"})
+            await broadcast(room.viewers, {"type": "service_updated", "service": room.service, "service_inside": room.service_inside})
+            await broadcast(room.trackers, {"type": "service_updated", "service": room.service, "service_inside": room.service_inside}); return
+        elif kind == "identity_update":
+            preset = str(data.get("preset", "EE")).upper()
+            if preset not in IDENTITY_COLORS: raise ValueError("invalid vehicle preset")
+            initials = str(data.get("initials") or preset).upper().strip()[:3]
+            if not initials or not initials.isalnum(): raise ValueError("invalid vehicle initials")
+            room.identity = {"preset": preset, "initials": initials, "color": IDENTITY_COLORS[preset]}
+            await broadcast(room.viewers, {"type": "identity_updated", "identity": room.identity}); return
+        elif kind == "stages_import":
+            selected = data.get("stages")
+            if not isinstance(selected, list) or not selected: raise ValueError("select at least one stage")
+            if len(room.stages) + len(selected) > MAX_STAGES: raise ValueError("stage limit exceeded")
+            filename = str(data.get("filename", "stage"))
+            replace_id = safe_id(data.get("replace_id"))
+            imported = [validate_stage(item, filename) for item in selected[:MAX_STAGES]]
+            if replace_id and replace_id in room.stages:
+                idx = room.stage_order.index(replace_id)
+                room.stage_order.pop(idx); room.stages.pop(replace_id, None)
+                imported = imported[:1]
+            for offset, stage in enumerate(imported):
+                room.stages[stage.id] = stage
+                if replace_id:
+                    room.stage_order.insert(idx + offset, stage.id)
+                else:
+                    room.stage_order.append(stage.id)
+            room.selected_stage_id = imported[0].id
+            await broadcast(room.viewers, {"type": "stages_updated", "stages": room.stage_list(), "selected_stage_id": room.selected_stage_id}); return
+        elif kind == "stage_action":
+            sid, action = safe_id(data.get("stage_id")), data.get("action")
+            stage = room.stages.get(sid or "")
+            if stage is None: raise ValueError("stage not found")
+            if action == "remove":
+                room.stages.pop(stage.id); room.stage_order.remove(stage.id)
+                if room.selected_stage_id == stage.id: room.selected_stage_id = room.stage_order[0] if room.stage_order else None
+            elif action == "select": room.selected_stage_id = stage.id
+            elif action == "visibility": stage.visible = bool(data.get("visible"))
+            elif action == "rename":
+                name = str(data.get("name", "")).strip()
+                if not name: raise ValueError("stage name is required")
+                stage.name = name[:80]
+            elif action == "proximity":
+                stage.start_enabled = bool(data.get("start_enabled"))
+                stage.finish_enabled = bool(data.get("finish_enabled"))
+                stage.start_distance_m = bounded_number(data.get("start_distance_m"), 10, 10_000, "start distance")
+                stage.finish_distance_m = bounded_number(data.get("finish_distance_m"), 10, 10_000, "finish distance")
+            else: raise ValueError("invalid stage action")
+            await broadcast(room.viewers, {"type": "stages_updated", "stages": room.stage_list(), "selected_stage_id": room.selected_stage_id}); return
+        elif kind == "stop_car_send":
+            if room.stop_car and room.stop_car.resolved_ms is None:
+                room.stop_car.sent_ms, room.stop_car.delivered_ms, room.stop_car.crew_ack_ms, room.stop_car.team_ack_ms = now_ms(), None, None, None
+                room.stop_car.repeat_count += 1
+            else: room.stop_car = StopCarState(id=new_id("stopcar"), sent_ms=now_ms())
+            payload = {"type": "stop_car_updated", "stop_car": room.stop_car.wire()}
+            await broadcast(room.viewers, payload)
+            await broadcast(room.trackers, {"type": "control_message", "control": "stop_car", "stop_car": room.stop_car.wire()}); return
+        elif kind == "stop_car_team_ack":
+            if not room.stop_car or data.get("command_id") != room.stop_car.id or not room.stop_car.crew_ack_ms: raise ValueError("crew acknowledgement is required")
+            room.stop_car.team_ack_ms = room.stop_car.team_ack_ms or now_ms()
+            payload = {"type": "stop_car_updated", "stop_car": room.stop_car.wire()}
+            await broadcast(room.viewers, payload); await broadcast(room.trackers, payload); return
+        elif kind == "stop_car_resolve":
+            if not room.stop_car or data.get("command_id") != room.stop_car.id: raise ValueError("STOP CAR command not found")
+            room.stop_car.resolved_ms = now_ms()
+            payload = {"type": "stop_car_updated", "stop_car": room.stop_car.wire()}
+            await broadcast(room.viewers, payload); await broadcast(room.trackers, payload); return
+        elif kind == "mileage_record_action":
+            action, rid = data.get("action"), safe_id(data.get("record_id"))
+            record = next((r for r in room.mileage_records if r.id == rid), None)
+            if action in {"rename", "include", "delete"} and record is None: raise ValueError("mileage record not found")
+            if action == "rename":
+                name = str(data.get("name", "")).strip()
+                if not name: raise ValueError("name is required")
+                record.name = name[:80]
+            elif action == "include": record.included = bool(data.get("included"))
+            elif action == "delete": room.mileage_records = [r for r in room.mileage_records if r.id != rid]
+            elif action == "select_all":
+                for r in room.mileage_records: r.included = bool(data.get("included"))
+            else: raise ValueError("invalid mileage action")
+            room.persist()
+        elif kind == "mileage_restore":
+            if not isinstance(data.get("mileage"), dict): raise ValueError("invalid mileage backup")
+            room.restore_ledger(data["mileage"]); room.persist()
+        elif kind == "mileage_total_reset":
+            room.recorded_total_m = room.trip_distance_m = room.current.distance_m = 0.0
+            room.current.daily_m.clear(); room.mileage_records.clear(); room.trip_started_ms = now_ms(); room.persist()
+        else:
+            raise ValueError("unsupported viewer message")
+        await broadcast(room.viewers, {"type": "mileage_updated", "mileage": room.mileage_payload()})
+        await broadcast(room.trackers, {"type": "mileage_updated", "mileage": room.mileage_payload()})
+    except (ValueError, TypeError) as exc:
+        await send_json(ws, {"type": "error", "message": str(exc)})
+
+
+def local_name(tag: str) -> str:
+    return tag.rsplit("}", 1)[-1]
+
+
+def kml_candidates(data: bytes, filename: str) -> list[dict[str, Any]]:
+    root = ET.fromstring(data)
+    result: list[dict[str, Any]] = []
+    for placemark in (e for e in root.iter() if local_name(e.tag) == "Placemark"):
+        name = next((e.text.strip() for e in placemark.iter() if local_name(e.tag) == "name" and e.text and e.text.strip()), Path(filename).stem)
+        for elem in (e for e in placemark.iter() if local_name(e.tag) == "coordinates" and e.text):
+            coords = []
+            for token in elem.text.split():
+                parts = token.split(",")
+                if len(parts) >= 2:
+                    try: coords.append([float(parts[1]), float(parts[0])])
+                    except ValueError: pass
+            if len(coords) >= 2: result.append({"name": name, "coords": coords})
+    if not result:
+        coords = []
+        for elem in (e for e in root.iter() if local_name(e.tag) == "coordinates" and e.text):
+            for token in elem.text.split():
+                parts = token.split(",")
+                if len(parts) >= 2:
+                    try: coords.append([float(parts[1]), float(parts[0])])
+                    except ValueError: pass
+        if len(coords) >= 2: result.append({"name": Path(filename).stem, "coords": coords})
+    return result
+
+
+def gpx_candidates(data: bytes, filename: str) -> list[dict[str, Any]]:
+    root = ET.fromstring(data)
+    result: list[dict[str, Any]] = []
+    for parent in (e for e in root.iter() if local_name(e.tag) in {"trk", "rte"}):
+        name = next((e.text.strip() for e in parent if local_name(e.tag) == "name" and e.text and e.text.strip()), Path(filename).stem)
+        coords = []
+        for point in (e for e in parent.iter() if local_name(e.tag) in {"trkpt", "rtept"}):
+            try: coords.append([float(point.attrib["lat"]), float(point.attrib["lon"])])
+            except (KeyError, ValueError): pass
+        if len(coords) >= 2: result.append({"name": name, "coords": coords})
+    return result
+
+
+def parse_stage_upload(data: bytes, filename: str) -> list[dict[str, Any]]:
+    suffix = Path(filename).suffix.lower()
+    if suffix == ".kml": result = kml_candidates(data, filename)
+    elif suffix == ".gpx": result = gpx_candidates(data, filename)
+    elif suffix == ".kmz":
+        result = []
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            infos = [i for i in archive.infolist() if i.filename.lower().endswith(".kml") and i.file_size <= MAX_STAGE_UPLOAD]
+            if sum(i.file_size for i in infos) > MAX_STAGE_UPLOAD * 2: raise ValueError("KMZ contents are too large")
+            for info in infos: result.extend(kml_candidates(archive.read(info), Path(info.filename).name))
+    else: raise ValueError("use a KML, KMZ or GPX file")
+    if not result: raise ValueError("no stage routes were found in the file")
+    output = []
+    for candidate in result[:MAX_STAGES]:
+        coords = candidate["coords"]
+        step = max(1, math.ceil(len(coords) / MAX_STAGE_POINTS))
+        coords = coords[::step]
+        output.append({"name": candidate["name"][:80], "coords": coords, "length_m": round(route_length_m(coords), 2), "point_count": len(coords)})
+    return output
+
+
+async def stage_preview(request: web.Request) -> web.Response:
+    room_name = safe_room(request.query.get("room"))
+    token = request.headers.get("X-Viewer-Token", "")
+    if room_name is None or not hmac.compare_digest(token, VIEWER_TOKEN):
+        raise web.HTTPUnauthorized(text="authentication failed")
+    reader = await request.multipart()
+    field = await reader.next()
+    if field is None or field.name != "file" or not field.filename:
+        raise web.HTTPBadRequest(text="stage file required")
+    data = await field.read(decode=False)
+    if len(data) > MAX_STAGE_UPLOAD: raise web.HTTPRequestEntityTooLarge(max_size=MAX_STAGE_UPLOAD, actual_size=len(data))
+    try: candidates = parse_stage_upload(data, field.filename)
+    except (ValueError, ET.ParseError, zipfile.BadZipFile) as exc: raise web.HTTPBadRequest(text=str(exc)) from exc
+    return web.json_response({"filename": Path(field.filename).name, "candidates": candidates})
 
 
 async def websocket_handler(request: web.Request) -> web.WebSocketResponse:
-    ws = web.WebSocketResponse(heartbeat=15, autoping=True, max_msg_size=2 * 1024 * 1024)
+    ws = web.WebSocketResponse(heartbeat=15, autoping=True, max_msg_size=8 * 1024 * 1024)
     await ws.prepare(request)
-    room: RoomState | None = None
-    role: str | None = None
+    room = None; role = None
     try:
         first = await asyncio.wait_for(ws.receive(), timeout=15)
-        if first.type != WSMsgType.TEXT:
-            await ws.close(code=4001, message=b"authentication required")
-            return ws
-        try:
-            auth = json.loads(first.data)
-        except json.JSONDecodeError:
-            await ws.close(code=4002, message=b"invalid authentication")
-            return ws
-        candidate_room = safe_room(auth.get("room"))
-        candidate_role = auth.get("role")
-        token = auth.get("token")
-        expected = TRACKER_TOKEN if candidate_role == "tracker" else VIEWER_TOKEN
-        if (
-            auth.get("type") != "auth" or candidate_room is None or candidate_role not in {"tracker", "viewer"}
-            or not isinstance(token, str) or not hmac.compare_digest(token, expected)
-        ):
-            await ws.close(code=4003, message=b"authentication failed")
-            return ws
-
-        room = get_room(candidate_room)
-        role = candidate_role
+        if first.type != WSMsgType.TEXT: raise ValueError("authentication required")
+        auth = json.loads(first.data)
+        room_name, role, token = safe_room(auth.get("room")), auth.get("role"), auth.get("token")
+        expected = TRACKER_TOKEN if role == "tracker" else VIEWER_TOKEN
+        if auth.get("type") != "auth" or room_name is None or role not in {"tracker", "viewer"} or not isinstance(token, str) or not hmac.compare_digest(token, expected):
+            await ws.close(code=4003, message=b"authentication failed"); return ws
+        room = get_room(room_name)
         sockets = room.trackers if role == "tracker" else room.viewers
         sockets.add(ws)
-        await send_json(ws, {
-            "type": "auth_ok", "role": role, "room": room.name, "session_id": room.current.id,
-            "heartbeat_seconds": HEARTBEAT_SECONDS, "server_time_ms": now_ms(),
-        })
+        await send_json(ws, {"type": "auth_ok", "role": role, "room": room.name, "session_id": room.current.id, "heartbeat_seconds": HEARTBEAT_SECONDS, "server_time_ms": now_ms()})
         await send_json(ws, room_state_payload(room))
         if role == "tracker":
             await broadcast(room.viewers, {"type": "tracker_status", "online": True, "server_time_ms": now_ms()})
-
+            if room.stop_car and room.stop_car.resolved_ms is None:
+                await send_json(ws, {"type": "control_message", "control": "stop_car", "stop_car": room.stop_car.wire()})
         async for message in ws:
             if message.type == WSMsgType.TEXT:
-                try:
-                    data = json.loads(message.data)
+                try: data = json.loads(message.data)
                 except json.JSONDecodeError:
-                    await send_json(ws, {"type": "error", "message": "invalid JSON"})
-                    continue
-                if data.get("type") == "heartbeat":
-                    await send_json(ws, {"type": "heartbeat_ack", "client_time_ms": data.get("client_time_ms"), "server_time_ms": now_ms()})
-                elif role == "tracker":
-                    await handle_tracker_message(ws, room, data)
-                else:
-                    await handle_viewer_message(ws, room, data)
-            elif message.type in {WSMsgType.ERROR, WSMsgType.CLOSE, WSMsgType.CLOSED}:
-                break
-    except asyncio.TimeoutError:
-        await ws.close(code=4001, message=b"authentication timeout")
+                    await send_json(ws, {"type": "error", "message": "invalid JSON"}); continue
+                if data.get("type") == "heartbeat": await send_json(ws, {"type": "heartbeat_ack", "client_time_ms": data.get("client_time_ms"), "server_time_ms": now_ms()})
+                elif role == "tracker": await handle_tracker_message(ws, room, data)
+                else: await handle_viewer_message(ws, room, data)
+            elif message.type in {WSMsgType.ERROR, WSMsgType.CLOSE, WSMsgType.CLOSED}: break
+    except (asyncio.TimeoutError, ValueError, json.JSONDecodeError):
+        if not ws.closed: await ws.close(code=4001, message=b"authentication error")
     finally:
         if room is not None and role is not None:
             sockets = room.trackers if role == "tracker" else room.viewers
@@ -753,24 +949,18 @@ async def security_headers(request: web.Request, handler: Any) -> web.StreamResp
     response = await handler(request)
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
-    response.headers["Permissions-Policy"] = (
-        "geolocation=(self), microphone=(self), accelerometer=(self), gyroscope=(self), screen-wake-lock=(self)"
-    )
+    response.headers["Permissions-Policy"] = "geolocation=(self), microphone=(self), accelerometer=(self), gyroscope=(self), screen-wake-lock=(self)"
     response.headers["Content-Security-Policy"] = (
-        "default-src 'self'; "
-        "script-src 'self' https://unpkg.com; "
-        "style-src 'self' 'unsafe-inline' https://unpkg.com; "
-        "img-src 'self' data: https://api.maptiler.com; "
-        "connect-src 'self' ws: wss: https://api.maptiler.com https://unpkg.com; "
+        "default-src 'self'; script-src 'self' https://unpkg.com; style-src 'self' 'unsafe-inline' https://unpkg.com; "
+        "img-src 'self' data: https://api.maptiler.com; connect-src 'self' ws: wss: https://api.maptiler.com https://unpkg.com; "
         "font-src 'self'; media-src 'self' blob:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
     )
-    if request.path.endswith((".html", ".js", ".css", ".svg")) or request.path == "/":
-        response.headers["Cache-Control"] = "no-store, max-age=0"
+    if request.path.endswith((".html", ".js", ".css", ".svg")) or request.path == "/": response.headers["Cache-Control"] = "no-store, max-age=0"
     return response
 
 
 async def health(_: web.Request) -> web.Response:
-    return web.json_response({"ok": True, "rooms": len(ROOMS), "time_ms": now_ms()})
+    return web.json_response({"ok": True, "version": "4.0", "rooms": len(ROOMS), "mileage_store": MILEAGE_STORE.available, "time_ms": now_ms()})
 
 
 async def index(_: web.Request) -> web.FileResponse:
@@ -778,8 +968,9 @@ async def index(_: web.Request) -> web.FileResponse:
 
 
 def create_app() -> web.Application:
-    app = web.Application(middlewares=[security_headers])
+    app = web.Application(middlewares=[security_headers], client_max_size=MAX_STAGE_UPLOAD + 1024)
     app.router.add_get("/healthz", health)
+    app.router.add_post("/api/stages/preview", stage_preview)
     app.router.add_get("/ws", websocket_handler)
     app.router.add_get("/", index)
     app.router.add_static("/", PUBLIC_DIR, show_index=False)
@@ -787,6 +978,4 @@ def create_app() -> web.Application:
 
 
 if __name__ == "__main__":
-    if TRACKER_TOKEN.startswith("change-me") or VIEWER_TOKEN.startswith("change-me"):
-        print("WARNING: set TRACKER_TOKEN and VIEWER_TOKEN before public deployment")
-    web.run_app(create_app(), host="0.0.0.0", port=int(os.getenv("PORT", "3000")))
+    web.run_app(create_app(), host="0.0.0.0", port=int(os.getenv("PORT", "10000")))
