@@ -1,4 +1,4 @@
-"""TGR-WRT Vehicle Status V4.
+"""TGR-WRT Vehicle Status V4.1.
 
 The V4 server deliberately retains the V3 aiohttp/WebSocket relay architecture.
 Live route, stage definitions and alerts are room-scoped in memory. Mileage ledgers
@@ -185,9 +185,9 @@ class StageRecord:
     length_m: float
     visible: bool = True
     start_enabled: bool = True
-    start_distance_m: float = 200.0
+    start_distance_m: float = 50.0
     finish_enabled: bool = True
-    finish_distance_m: float = 200.0
+    finish_distance_m: float = 50.0
 
     def wire(self) -> dict[str, Any]:
         return asdict(self)
@@ -574,8 +574,17 @@ async def handle_tracker_event(ws: web.WebSocketResponse, room: RoomState, data:
             await send_json(ws, {"type": "team_acknowledgement", "event": existing.wire()})
         return
     event = make_event(room, kind, "crew" if kind != "possible_incident" else "automatic", event_id=event_id, detail=data.get("detail"))
+    answered_requests: list[EventRecord] = []
+    if kind in {"crew_sos", "crew_ok"}:
+        stamp = now_ms()
+        for pending in room.events.values():
+            if pending.kind == "status_request" and pending.resolved_ms is None:
+                pending.resolved_ms = stamp
+                answered_requests.append(pending)
     await send_json(ws, {"type": "event_delivery", "event_id": event_id, "delivered": True, "duplicate": False, "server_time_ms": now_ms()})
     await broadcast(room.viewers, {"type": "event_created", "event": event.wire()})
+    for answered in answered_requests:
+        await broadcast(room.viewers, {"type": "event_updated", "event": answered.wire(), "action": "crew_response"})
 
 
 async def handle_tracker_message(ws: web.WebSocketResponse, room: RoomState, data: dict[str, Any]) -> None:
@@ -673,8 +682,8 @@ def validate_stage(raw: dict[str, Any], filename: str) -> StageRecord:
     return StageRecord(
         id=new_id("stage"), name=str(raw.get("name") or Path(filename).stem)[:80], filename=filename[:160],
         coords=coords, length_m=route_length_m(coords), visible=bool(raw.get("visible", True)),
-        start_enabled=bool(raw.get("start_enabled", True)), start_distance_m=bounded_number(raw.get("start_distance_m", 200), 10, 10_000, "start distance"),
-        finish_enabled=bool(raw.get("finish_enabled", True)), finish_distance_m=bounded_number(raw.get("finish_distance_m", 200), 10, 10_000, "finish distance"),
+        start_enabled=bool(raw.get("start_enabled", True)), start_distance_m=bounded_number(raw.get("start_distance_m", 50), 10, 10_000, "start distance"),
+        finish_enabled=bool(raw.get("finish_enabled", True)), finish_distance_m=bounded_number(raw.get("finish_distance_m", 50), 10, 10_000, "finish distance"),
     )
 
 

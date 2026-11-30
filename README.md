@@ -1,6 +1,6 @@
-# TGR-WRT Vehicle Status V4
+# TGR-WRT Vehicle Status V4.1
 
-Complete replacement package built on the working V3 aiohttp/WebSocket architecture.
+Complete replacement package built directly on the working V4 project and retaining its aiohttp/WebSocket architecture.
 
 > **Safety:** This browser application is a supplementary monitoring aid. It does not replace official rally safety, radio, emergency, or event-control procedures. Delivery cannot be guaranteed when a browser is suspended, a phone is locked, or network service is unavailable.
 
@@ -13,6 +13,18 @@ Complete replacement package built on the working V3 aiohttp/WebSocket architect
 - Automatic UTC daily allocation, session summaries, editable report inclusion/name/delete controls, CSV export and PDF generation.
 - Browser mileage backup plus SQLite ledger. The last-known position, stationary timer, map quick controls and pre-event system check are included.
 - Existing GPS filtering, MapTiler map, service geofence, SOS/CREW OK acknowledgement, incident detection, route/history sync, authentication, sound settings and reconnection behavior remain in the same architecture.
+
+## V4.1 corrections
+
+- Fixed phone GPS-age display: ordinary position acknowledgements no longer replace it with “Server confirmed”.
+- Restored SOS and CREW OK vibration feedback and changed the two phone buttons to equal width.
+- Added a fixed phone crew-status-request area with timestamp, sound and vibration; its appearance does not move other controls.
+- Moved all active PC banners into a fixed overlay beside the right panel. The right-panel Notifications area is history-only and independently scrollable.
+- Enlarged the right-panel vehicle data and moved Duration, Max speed and Points below Service.
+- Replaced the duplicate Follow checkbox with a fixed toolbar Follow button: green means active and dragging the map disables it.
+- Separated the Leaflet zoom control from the boxed map toolbar.
+- Added visible vehicle-colour presets and Streets, Outdoor and Satellite Hybrid map-style choices.
+- Changed new-stage START and FINISH proximity defaults to 50 m.
 
 ## Repository layout
 
@@ -53,7 +65,7 @@ Open `http://localhost:10000`. The default development tokens are `change-me-tra
 ## Upload to the existing GitHub repository
 
 1. Back up the current repository with **Code → Download ZIP**.
-2. Extract this V4 package locally.
+2. Extract this V4.1 package locally.
 3. In the existing repository, replace the root files with the root files from this package.
 4. Replace the contents of the existing `public/` folder with this package's `public/` files. Keep the folder itself.
 5. Add `README.md`, `.gitignore`, and `tests/`.
@@ -88,6 +100,8 @@ Without a mounted disk, the browser backup still restores mileage when the same 
 7. **Mileage:** Drive a short safe test, press ZERO, create a named session, verify TRIP/SESSION/TODAY/TOTAL behavior, edit report rows, and export CSV/PDF.
 8. **Restart:** Restart the service and verify that mileage restores from SQLite or the team-browser backup. Reimport temporary stages as expected.
 9. **Phone constraints:** Test Edge on the actual managed Samsung S24 with screen lock/background behavior. Browser suspension can prevent GPS, sound and STOP CAR delivery.
+10. **V4.1 layouts:** Trigger several active alerts, verify that the PC right-panel data and controls do not move, and verify that the phone crew-request area does not move SOS, CREW OK or telemetry.
+11. **Map controls:** Verify Follow active/inactive colours, manual-drag disabling, one-time Vehicle/Service/fit actions, separated zoom buttons and all three map styles.
 
 ## Operational notes
 
