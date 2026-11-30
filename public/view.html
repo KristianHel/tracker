@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="theme-color" content="#090b0e">
+  <title>Live map | TGR-WRT Vehicle Status V3</title>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+  <link rel="stylesheet" href="/styles.css">
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" defer></script>
+  <script src="/viewer.js" defer></script>
+</head>
+<body class="viewer-page">
+  <header class="app-header">
+    <div class="brand"><img src="/tgr-wrt-wordmark.svg" alt="TGR-WRT"><span>VEHICLE STATUS <b>V3</b></span></div>
+    <div class="header-signals" aria-label="Connection status">
+      <span><i id="server-dot" class="signal-light red"></i><b id="server-status">OFFLINE</b></span>
+      <span><i id="tracker-dot" class="signal-light red"></i><b id="tracker-status">PHONE OFFLINE</b></span>
+      <span><i id="gps-dot" class="signal-light red"></i><b id="gps-status">GPS STALE</b></span>
+    </div>
+    <button id="settings-open" class="icon-button header-button" type="button" aria-label="Open settings">⚙</button>
+  </header>
+
+  <main class="operations-layout">
+    <section class="map-stage">
+      <div id="map" aria-label="Live vehicle map"></div>
+      <div id="primary-alerts" class="primary-alerts" aria-live="assertive"></div>
+      <div id="toast-stack" class="toast-stack" aria-live="polite"></div>
+      <div class="map-tools" aria-label="Map tools">
+        <button id="locate-vehicle" type="button">⌖ Locate vehicle</button>
+        <button id="fit-route" type="button">Fit route</button>
+        <button id="set-service" type="button">Set service</button>
+      </div>
+      <div id="map-pick-note" class="map-pick-note hidden">Click the service-area centre on the map · <button id="cancel-map-pick" type="button">Cancel</button></div>
+    </section>
+
+    <aside class="ops-sidebar">
+      <section class="sidebar-section vehicle-summary">
+        <div class="section-title"><div><span class="eyebrow">LIVE VEHICLE</span><h1><span id="vehicle-id-badge" class="vehicle-id-badge">EE</span><span id="live-state">Waiting for GPS</span></h1></div><button id="request-status" class="compact-button" type="button">Request status</button></div>
+        <div class="metric-hero"><span id="speed">—</span><small>km/h</small></div>
+        <dl class="status-list">
+          <div><dt>Coordinates</dt><dd id="coordinates">—</dd></div>
+          <div><dt>Heading</dt><dd id="heading">—</dd></div>
+          <div><dt>Accuracy</dt><dd id="accuracy">—</dd></div>
+          <div><dt>Last GPS</dt><dd id="last-update">—</dd></div>
+          <div><dt>Battery</dt><dd id="battery">Unsupported</dd></div>
+          <div><dt>Noise</dt><dd id="noise">—</dd></div>
+          <div><dt>Acceleration</dt><dd id="acceleration">—</dd></div>
+          <div><dt>Service</dt><dd id="service-state">Not defined</dd></div>
+        </dl>
+      </section>
+
+      <section class="sidebar-section active-section">
+        <div class="section-title"><div><span class="eyebrow">NOTIFICATIONS</span><h2>Active events</h2></div></div>
+        <div id="active-events" class="active-events"><p class="empty">No active alerts.</p></div>
+      </section>
+
+      <section class="sidebar-section session-section">
+        <div class="tabs" role="tablist"><button id="live-tab" class="active" role="tab">Live</button><button id="history-tab" role="tab">History</button><button id="events-tab" role="tab">Events</button></div>
+        <div id="live-panel" class="tab-panel">
+          <dl class="session-metrics"><div><dt>Session</dt><dd id="duration">00:00:00</dd></div><div><dt>Distance</dt><dd id="distance">0.00 km</dd></div><div><dt>Max speed</dt><dd id="max-speed">0.0 km/h</dd></div><div><dt>Points</dt><dd id="trail-points">0</dd></div></dl>
+          <label class="check-row"><input id="follow-car" type="checkbox" checked> Follow vehicle automatically</label>
+          <button id="new-session" class="warning full" type="button">ZERO / New session</button>
+        </div>
+        <div id="history-panel" class="tab-panel hidden"><div id="session-list" class="session-list"></div></div>
+        <div id="events-panel" class="tab-panel hidden"><div id="event-log" class="event-log"></div></div>
+      </section>
+
+      <footer class="sidebar-footer">
+        <button id="export-gpx" type="button">Export GPX</button><button id="export-csv" type="button">Export CSV</button>
+      </footer>
+    </aside>
+  </main>
+
+  <dialog id="settings-dialog" class="settings-dialog pc-settings">
+    <form id="settings-form" method="dialog">
+      <header><div><span class="eyebrow">CONFIGURATION</span><h2>Monitoring & sounds</h2></div><button class="icon-button" value="cancel" aria-label="Close">×</button></header>
+      <fieldset><legend>Service area</legend>
+        <div class="form-grid"><label>Diameter (m)<input id="service-diameter" type="number" min="5" max="1000" step="1" value="20"></label><label>Confirmation (s)<input id="service-confirm" type="number" min="0" max="30" step="0.5" value="3"></label><label>Hysteresis (m)<input id="service-hysteresis" type="number" min="0" max="100" step="1" value="5"></label></div>
+        <div class="button-row"><button id="reposition-service" class="secondary" type="button">Pick centre on map</button><button id="clear-service" class="danger-ghost" type="button">Remove service</button></div>
+      </fieldset>
+      <fieldset><legend>Vehicle identity</legend>
+        <div class="form-grid vehicle-identity-grid"><label>Preset<select id="vehicle-preset"><option value="EE">EE - red</option><option value="OS">OS - cyan</option><option value="SP">SP - purple</option><option value="TK">TK - green</option><option value="OI">OI - yellow</option><option value="KR">KR - black</option><option value="CUSTOM">Custom - grey</option></select></label><label>Custom initials<input id="vehicle-custom" type="text" maxlength="4" pattern="[A-Za-z0-9]{1,4}" value="CAR" disabled></label><div class="vehicle-preview-wrap"><span>Preview</span><strong id="vehicle-preview" class="vehicle-preview">EE</strong></div></div>
+      </fieldset>
+      <fieldset><legend>Microphone activity</legend>
+        <label class="switch-row"><span>Enable noise activity<small>Relative microphone level; not calibrated dBA.</small></span><input id="noise-enabled" type="checkbox"></label>
+        <div class="form-grid"><label>Threshold (dBFS)<input id="noise-threshold" type="number" min="-100" max="-5" step="1" value="-28"></label><label>Duration (ms)<input id="noise-duration" type="number" min="250" max="15000" step="250" value="1500"></label></div>
+      </fieldset>
+      <fieldset><legend>Possible incident</legend>
+        <label class="switch-row"><span>Enable acceleration monitoring<small>Experimental; acknowledgement never resolves an incident.</small></span><input id="incident-enabled" type="checkbox" checked></label>
+        <div class="form-grid"><label>Threshold (g)<input id="incident-threshold" type="number" min="1.1" max="10" step="0.1" value="2.5"></label><label>Cooldown (s)<input id="incident-cooldown" type="number" min="5" max="300" step="5" value="30"></label></div>
+      </fieldset>
+      <fieldset><legend>Notification sound</legend>
+        <div class="form-grid"><label>Alarm pattern<select id="alarm-pattern"><option value="urgent">Urgent pulse</option><option value="siren">Siren</option><option value="off">Off</option></select></label><label>Information sound<select id="info-pattern"><option value="chime">Chime</option><option value="beep">Beep</option><option value="off">Off</option></select></label><label>Volume<input id="sound-volume" type="range" min="0" max="1" step="0.05" value="0.7"></label></div>
+        <button id="test-sound" class="secondary" type="button">Test sound</button>
+      </fieldset>
+      <p class="note">Settings and history are held only in server/browser memory and reset on restart.</p>
+      <button class="primary full" id="save-settings" value="default">Save settings</button>
+    </form>
+  </dialog>
+</body>
+</html>
