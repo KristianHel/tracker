@@ -339,6 +339,7 @@ class RoomState:
     mileage_records: list[MileageRecord] = field(default_factory=list)
     ledger_restored: bool = False
     operational_updated_ms: int = 0
+    stage_updated_ms: int = 0
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
     def __post_init__(self) -> None:
@@ -382,6 +383,7 @@ class RoomState:
             "selected_stage_id": self.selected_stage_id,
             "stop_car": self.stop_car.wire() if self.stop_car else None,
             "updated_ms": self.operational_updated_ms,
+            "stage_updated_ms": self.stage_updated_ms,
             "storage": "sqlite+browser" if OPERATIONAL_STORE.available else "browser-backup",
         }
 
@@ -389,7 +391,55 @@ class RoomState:
         self.operational_updated_ms = max(now_ms(), self.operational_updated_ms + 1)
         OPERATIONAL_STORE.save(self.name, self.operational_payload())
 
-    def restore_operational(self, data: dict[str, Any], *, allow_older: bool = False) -> bool:
+    def touch_stages(self) -> None:
+        self.stage_updated_ms = max(now_ms(), self.stage_updated_ms + 1)
+
+    def parse_stages(self, data: dict[str, Any]) -> tuple[dict[str, StageRecord], list[str], str | None]:
+        """Validate an isolated stage snapshot without changing live room state."""
+        stages: dict[str, StageRecord] = {}
+        stage_order: list[str] = []
+        for raw in data.get("stages", [])[:MAX_STAGES]:
+            if not isinstance(raw, dict):
+                continue
+            sid = safe_id(raw.get("id"))
+            coords_raw = raw.get("coords")
+            if sid is None or not isinstance(coords_raw, list) or len(coords_raw) < 2:
+                continue
+            step = max(1, math.ceil(len(coords_raw) / MAX_STAGE_POINTS))
+            coords = [
+                [bounded_number(item[0], -90, 90, "stage latitude"), bounded_number(item[1], -180, 180, "stage longitude")]
+                for item in coords_raw[::step] if isinstance(item, list) and len(item) >= 2
+            ]
+            if len(coords) < 2:
+                continue
+            stage = StageRecord(
+                id=sid, name=str(raw.get("name") or "Stage")[:80], filename=str(raw.get("filename") or "stage")[:160],
+                coords=coords, length_m=route_length_m(coords), visible=bool(raw.get("visible", True)),
+                start_enabled=bool(raw.get("start_enabled", True)), start_distance_m=bounded_number(raw.get("start_distance_m", 50), 10, 10_000, "start distance"),
+                finish_enabled=bool(raw.get("finish_enabled", True)), finish_distance_m=bounded_number(raw.get("finish_distance_m", 50), 10, 10_000, "finish distance"),
+            )
+            stages[sid] = stage
+            stage_order.append(sid)
+        selected = safe_id(data.get("selected_stage_id"))
+        selected_stage_id = selected if selected in stages else (stage_order[0] if stage_order else None)
+        return stages, stage_order, selected_stage_id
+
+    def restore_stages(self, data: dict[str, Any], *, allow_older: bool = False) -> bool:
+        """Restore only stages, so a browser recovery cannot replace alerts or STOP CAR."""
+        try:
+            incoming_updated = max(0, int(data.get("updated_ms", 0)))
+            if not allow_older and incoming_updated <= self.stage_updated_ms:
+                return False
+            stages, stage_order, selected = self.parse_stages(data)
+        except (TypeError, ValueError):
+            return False
+        self.stages, self.stage_order, self.selected_stage_id = stages, stage_order, selected
+        self.stage_updated_ms = incoming_updated if allow_older else max(now_ms(), incoming_updated, self.stage_updated_ms + 1)
+        if not allow_older:
+            self.persist_operational()
+        return True
+
+    def restore_operational(self, data: dict[str, Any], *, allow_older: bool = False, restore_stages: bool = True) -> bool:
         """Validate and restore browser/SQLite operational state."""
         try:
             incoming_updated = max(0, int(data.get("updated_ms", 0)))
@@ -398,29 +448,8 @@ class RoomState:
         if not allow_older and incoming_updated <= self.operational_updated_ms:
             return False
 
-        stages: dict[str, StageRecord] = {}
-        stage_order: list[str] = []
         try:
-            for raw in data.get("stages", [])[:MAX_STAGES]:
-                sid = safe_id(raw.get("id"))
-                coords_raw = raw.get("coords")
-                if sid is None or not isinstance(coords_raw, list) or len(coords_raw) < 2:
-                    continue
-                step = max(1, math.ceil(len(coords_raw) / MAX_STAGE_POINTS))
-                coords = [
-                    [bounded_number(item[0], -90, 90, "stage latitude"), bounded_number(item[1], -180, 180, "stage longitude")]
-                    for item in coords_raw[::step] if isinstance(item, list) and len(item) >= 2
-                ]
-                if len(coords) < 2:
-                    continue
-                stage = StageRecord(
-                    id=sid, name=str(raw.get("name") or "Stage")[:80], filename=str(raw.get("filename") or "stage")[:160],
-                    coords=coords, length_m=route_length_m(coords), visible=bool(raw.get("visible", True)),
-                    start_enabled=bool(raw.get("start_enabled", True)), start_distance_m=bounded_number(raw.get("start_distance_m", 50), 10, 10_000, "start distance"),
-                    finish_enabled=bool(raw.get("finish_enabled", True)), finish_distance_m=bounded_number(raw.get("finish_distance_m", 50), 10, 10_000, "finish distance"),
-                )
-                stages[sid] = stage
-                stage_order.append(sid)
+            stages, stage_order, selected = self.parse_stages(data) if restore_stages else (self.stages, self.stage_order, self.selected_stage_id)
         except (TypeError, ValueError):
             return False
 
@@ -456,9 +485,12 @@ class RoomState:
             except (TypeError, ValueError):
                 stop_car = None
 
-        self.stages, self.stage_order = stages, stage_order
-        selected = safe_id(data.get("selected_stage_id"))
-        self.selected_stage_id = selected if selected in stages else (stage_order[0] if stage_order else None)
+        self.stages, self.stage_order, self.selected_stage_id = stages, stage_order, selected
+        if restore_stages:
+            try:
+                self.stage_updated_ms = max(0, int(data.get("stage_updated_ms", incoming_updated if stages else 0)))
+            except (TypeError, ValueError):
+                self.stage_updated_ms = incoming_updated if stages else 0
         self.events, self.event_order = events, event_order
         self.stop_car = stop_car
         self.operational_updated_ms = incoming_updated
@@ -686,6 +718,7 @@ def room_state_payload(room: RoomState) -> dict[str, Any]:
         "identity": room.identity, "stages": room.stage_list(), "selected_stage_id": room.selected_stage_id,
         "stop_car": room.stop_car.wire() if room.stop_car else None,
         "operational_updated_ms": room.operational_updated_ms,
+        "stage_updated_ms": room.stage_updated_ms,
         "mileage": room.mileage_payload(), "tracker_online": bool(room.trackers),
     }
 
@@ -908,11 +941,22 @@ async def handle_viewer_message(ws: web.WebSocketResponse, room: RoomState, data
             }); return
         elif kind == "operational_restore":
             operational = data.get("operational")
-            if not isinstance(operational, dict) or not room.restore_operational(operational):
+            if not isinstance(operational, dict) or not room.restore_operational(operational, restore_stages=False):
                 raise ValueError("operational backup is not newer than server state")
             await broadcast(room.viewers, room_state_payload(room))
             if room.stop_car and room.stop_car.resolved_ms is None:
                 await broadcast(room.trackers, {"type": "control_message", "control": "stop_car", "stop_car": room.stop_car.wire()})
+            return
+        elif kind == "stage_restore":
+            stage_backup = data.get("stage_backup")
+            if not isinstance(stage_backup, dict) or not room.restore_stages(stage_backup):
+                raise ValueError("stage backup is not newer than server state")
+            await broadcast(room.viewers, {
+                "type": "stages_updated", "stages": room.stage_list(),
+                "selected_stage_id": room.selected_stage_id,
+                "operational_updated_ms": room.operational_updated_ms,
+                "stage_updated_ms": room.stage_updated_ms,
+            })
             return
         elif kind == "request_status":
             event = make_event(room, "status_request", "team")
@@ -951,8 +995,9 @@ async def handle_viewer_message(ws: web.WebSocketResponse, room: RoomState, data
                 else:
                     room.stage_order.append(stage.id)
             room.selected_stage_id = imported[0].id
+            room.touch_stages()
             room.persist_operational()
-            await broadcast(room.viewers, {"type": "stages_updated", "stages": room.stage_list(), "selected_stage_id": room.selected_stage_id, "operational_updated_ms": room.operational_updated_ms}); return
+            await broadcast(room.viewers, {"type": "stages_updated", "stages": room.stage_list(), "selected_stage_id": room.selected_stage_id, "operational_updated_ms": room.operational_updated_ms, "stage_updated_ms": room.stage_updated_ms}); return
         elif kind == "stage_action":
             sid, action = safe_id(data.get("stage_id")), data.get("action")
             stage = room.stages.get(sid or "")
@@ -972,8 +1017,9 @@ async def handle_viewer_message(ws: web.WebSocketResponse, room: RoomState, data
                 stage.start_distance_m = bounded_number(data.get("start_distance_m"), 10, 10_000, "start distance")
                 stage.finish_distance_m = bounded_number(data.get("finish_distance_m"), 10, 10_000, "finish distance")
             else: raise ValueError("invalid stage action")
+            room.touch_stages()
             room.persist_operational()
-            await broadcast(room.viewers, {"type": "stages_updated", "stages": room.stage_list(), "selected_stage_id": room.selected_stage_id, "operational_updated_ms": room.operational_updated_ms}); return
+            await broadcast(room.viewers, {"type": "stages_updated", "stages": room.stage_list(), "selected_stage_id": room.selected_stage_id, "operational_updated_ms": room.operational_updated_ms, "stage_updated_ms": room.stage_updated_ms}); return
         elif kind == "stop_car_send":
             if room.stop_car and room.stop_car.resolved_ms is None:
                 room.stop_car.sent_ms, room.stop_car.delivered_ms, room.stop_car.crew_ack_ms, room.stop_car.team_ack_ms = now_ms(), None, None, None

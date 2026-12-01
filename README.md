@@ -1,6 +1,6 @@
 # TGR-WRT Vehicle Status V4.2
 
-Complete replacement package built directly on the working V4 project and retaining its aiohttp/WebSocket architecture.
+Complete replacement package verified against the working V4.1 baseline and retaining its aiohttp/WebSocket architecture. It includes the agreed V4.2 corrections plus the targeted repair described below.
 
 > **Safety:** This browser application is a supplementary monitoring aid. It does not replace official rally safety, radio, emergency, or event-control procedures. Delivery cannot be guaranteed when a browser is suspended, a phone is locked, or network service is unavailable.
 
@@ -37,6 +37,16 @@ Complete replacement package built directly on the working V4 project and retain
 - Persists imported stage definitions, incident/notification state, markers and an outstanding STOP CAR command to SQLite, with a same-browser backup for recovery after a service restart.
 - Enlarges the three PC header status circles and labels without increasing the header height.
 - Keeps monitoring, microphone/acceleration logic, sounds and the active-alert area unchanged.
+
+## V4.2 targeted repair
+
+- Restores the fixed lower-right mileage panel from V4.1: **TRIP, SESSION, TODAY, TOTAL, ZERO, NEW SESSION** with naming dialog, and **MILEAGE REPORT**.
+- Removes the duplicate notification-history section from the sidebar while retaining the working **HISTORY** dialog and its existing controls.
+- Uses Leaflet half-step wheel zoom (`zoomSnap: 0.5` with twice the normal wheel pixels per level), while leaving the +/− controls unchanged.
+- Separates the stage revision and browser recovery path from notification/STOP CAR state so unrelated newer alerts cannot overwrite imported stages.
+- Stores the room-specific stage backup in IndexedDB, with a localStorage fallback and migration from the earlier V4.2 browser snapshot.
+- Restores only the stage snapshot after an ephemeral Render restart; this recovery cannot replace alerts, incident markers or STOP CAR state.
+- Persists every stage import, reimport, rename, select, visibility, proximity or explicit removal operation with a distinct stage revision.
 
 ## Repository layout
 
@@ -90,7 +100,7 @@ The supplied `render.yaml` intentionally retains the existing service identity a
 
 V4.2 uses two layers:
 
-1. The team browser stores room-specific mileage and operational-state backups and restores a newer backup after a server restart.
+1. The team browser stores room-specific mileage and operational-state backups. Stage definitions use a separate IndexedDB backup (with localStorage fallback) and a separate revision so they can be restored safely after a server restart.
 2. The server stores mileage plus stages, notifications, incident markers and STOP CAR state in SQLite at `MILEAGE_DB_PATH` (default `data/mileage.sqlite3`).
 
 For server-side persistence across Render restarts, mount a Render persistent disk and set:
@@ -99,7 +109,7 @@ For server-side persistence across Render restarts, mount a Render persistent di
 MILEAGE_DB_PATH=/var/data/mileage.sqlite3
 ```
 
-Without a mounted disk, the same team browser can still restore mileage, stages and incident history when it reconnects. Do not clear that browser's site data during an event week. For resilience independent of one browser, use the mounted-disk option and export mileage CSV periodically.
+Without a mounted disk, the same team browser can still restore mileage, stages and incident history when it reconnects. Do not clear that browser's site data during an event week. An explicit stage removal updates the browser backup so that stage stays removed. For resilience independent of one browser, use the mounted-disk option and export mileage CSV periodically.
 
 ## Post-deployment verification
 
@@ -116,6 +126,8 @@ Without a mounted disk, the same team browser can still restore mileage, stages 
 11. **Map controls:** Verify Follow active/inactive colours, manual-drag disabling, one-time Vehicle/Service/fit actions, separated zoom buttons and all three map styles.
 12. **V4.2 history and markers:** Resolve a CREW OK and SOS, verify their markers remain, delete one marker only, delete one history row only, and use Clear history to confirm active notifications are retained.
 13. **V4.2 phone/map controls:** Long-press SOS and CREW OK to confirm no text selection/copy menu appears, then confirm mouse-wheel zoom changes at half the previous sensitivity.
+14. **V4.2 repaired controls:** Confirm the lower-right panel shows all four mileage counters, ZERO, NEW SESSION and MILEAGE REPORT; confirm there is no sidebar notification-history list.
+15. **Stage recovery:** Refresh the PC, disconnect/reconnect it, and restart the Render service. Confirm imported stages remain on the map and in STAGES each time. Then explicitly remove a stage and confirm it does not return after another refresh/restart.
 
 ## Operational notes
 
