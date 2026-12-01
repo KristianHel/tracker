@@ -63,5 +63,5 @@
 .notification-history-dialog .history-row small{display:block;margin-top:.25rem;color:var(--muted)}
 .history-actions{display:flex;gap:.4rem;flex-wrap:wrap;margin-top:.55rem}
 .history-actions button{padding:.36rem .52rem;font-size:.66rem}
-.session-section{flex:1 1 auto;min-height:0;overflow:auto}
+.session-section{flex:0 0 auto;min-height:0;overflow:visible;margin-top:auto}
 @media(max-width:1050px){.app-header .header-signals span{font-size:.7rem}.app-header .header-signals .signal-light{width:12px;height:12px}.header-actions{gap:.35rem}.header-actions .compact-button{padding:.42rem .48rem;font-size:.65rem}}

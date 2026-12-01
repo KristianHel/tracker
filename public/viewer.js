@@ -9,8 +9,8 @@
   const ui = {};
   ['server-dot','server-status','tracker-dot','tracker-status','gps-dot','gps-status','live-state','speed','coordinates','heading','accuracy','last-update','last-known','stationary','battery','noise','acceleration','service-state','active-count','active-events','notification-count','notification-history','notification-history-open','notification-history-dialog','clear-notification-history','session-list','event-log','duration','max-speed','trail-points','trip-distance','session-distance','today-distance','total-distance','session-name','vehicle-id','toast-stack','follow-car','settings-dialog','settings-form','settings-open','stages-dialog','stages-open','stage-list','stage-file','stage-import','stage-import-status','stage-preview-dialog','stage-preview-form','stage-preview-list','new-session-dialog','new-session-form','new-session-name','mileage-dialog','mileage-records','report-totals','system-check-dialog','system-check-list','stop-car-status','service-diameter','service-confirm','service-hysteresis','noise-enabled','noise-threshold','noise-duration','incident-enabled','incident-threshold','incident-cooldown','alarm-pattern','info-pattern','sound-volume','vehicle-preset','vehicle-initials','vehicle-presets','map-style','map-pick-note'].forEach(id => ui[id.replaceAll('-','_')] = $(id));
 
-  const state = {ws:null,retry:0,server:false,tracker:false,lastGps:null,lastPoint:null,lastMovingMs:null,session:null,sessions:[],events:new Map(),points:new Map(),viewPoints:new Map(),monitoring:{},service:{},service_inside:null,identity:{preset:'EE',initials:'EE',color:'#e31937'},stages:[],selectedStageId:null,stopCar:null,mileage:{records:[]},pickService:false,stagePreview:null,replaceStageId:null,restored:false,operationalRestored:false,operationalUpdatedMs:0,follow:true,mapStyle:'streets-v4',sound:{alarm:'urgent',info:'chime',volume:.7}};
-  const map = L.map('map',{zoomControl:true,wheelPxPerZoomLevel:120}).setView([61.5,24.5],6);
+  const state = {ws:null,retry:0,server:false,tracker:false,lastGps:null,lastPoint:null,lastMovingMs:null,session:null,sessions:[],events:new Map(),points:new Map(),viewPoints:new Map(),monitoring:{},service:{},service_inside:null,identity:{preset:'EE',initials:'EE',color:'#e31937'},stages:[],selectedStageId:null,stageUpdatedMs:0,stageBackupStarted:false,stopCar:null,mileage:{records:[]},pickService:false,stagePreview:null,replaceStageId:null,restored:false,operationalRestored:false,operationalUpdatedMs:0,follow:true,mapStyle:'streets-v4',sound:{alarm:'urgent',info:'chime',volume:.7}};
+  const map = L.map('map',{zoomControl:true,zoomSnap:0.5,wheelPxPerZoomLevel:120}).setView([61.5,24.5],6);
   const MAPTILER_KEY='PdeJFW1phMm1i9IbMmXK';
   const MAP_STYLES={
     'streets-v4':'Streets',
@@ -39,7 +39,7 @@
     state.ws=new WebSocket(wsUrl());
     state.ws.addEventListener('open',()=>state.ws.send(JSON.stringify({type:'auth',role:'viewer',room:auth.room,token:auth.token})));
     state.ws.addEventListener('message',e=>{let d;try{d=JSON.parse(e.data)}catch{return}handle(d)});
-    state.ws.addEventListener('close',()=>{state.server=false;renderSignals();setTimeout(connect,Math.min(15000,1000*2**Math.min(state.retry++,4)))});
+    state.ws.addEventListener('close',()=>{state.server=false;state.stageBackupStarted=false;renderSignals();setTimeout(connect,Math.min(15000,1000*2**Math.min(state.retry++,4)))});
     state.ws.addEventListener('error',()=>state.ws.close());
   }
   function handle(d){
@@ -61,23 +61,43 @@
     else if(d.type==='monitoring_updated'){state.monitoring=d.monitoring}
     else if(d.type==='service_updated'){state.service=d.service;state.service_inside=d.service_inside;renderService();ui.settings_dialog.close()}
     else if(d.type==='identity_updated'){state.identity=d.identity;renderIdentity();renderVehicle()}
-    else if(d.type==='stages_updated'){state.stages=d.stages||[];state.selectedStageId=d.selected_stage_id;updateOperationalRevision(d);renderStages();renderStageList();cacheOperational()}
+    else if(d.type==='stages_updated'){state.stages=d.stages||[];state.selectedStageId=d.selected_stage_id;state.stageUpdatedMs=Number(d.stage_updated_ms)||state.stageUpdatedMs;updateOperationalRevision(d);renderStages();renderStageList();cacheOperational();saveStageBackup()}
     else if(d.type==='stop_car_updated'){state.stopCar=d.stop_car;updateOperationalRevision(d);renderStopCar();cacheOperational()}
     else if(d.type==='mileage_updated'){applyMileage(d.mileage);renderMetrics();renderMileageReport()}
     else if(d.type==='error')toast(d.message||'Server error',true);
   }
   function applyRoom(d){
-    state.session=d.session;state.sessions=d.sessions||[];state.lastGps=d.last_gps_received_ms;state.tracker=!!d.tracker_online;state.monitoring=d.monitoring||{};state.service=d.service||{};state.service_inside=d.service_inside;state.identity=d.identity||state.identity;state.stages=d.stages||[];state.selectedStageId=d.selected_stage_id;state.stopCar=d.stop_car;state.events=new Map((d.events||[]).map(e=>[e.id,e]));state.operationalUpdatedMs=Number(d.operational_updated_ms)||0;applyMileage(d.mileage);renderSignals();renderService();renderIdentity();renderStages();renderStageList();renderStopCar();renderEvents();renderSessions();renderMetrics();maybeRestoreMileage();if(!maybeRestoreOperational())cacheOperational();
+    state.session=d.session;state.sessions=d.sessions||[];state.lastGps=d.last_gps_received_ms;state.tracker=!!d.tracker_online;state.monitoring=d.monitoring||{};state.service=d.service||{};state.service_inside=d.service_inside;state.identity=d.identity||state.identity;state.stages=d.stages||[];state.selectedStageId=d.selected_stage_id;state.stageUpdatedMs=Number(d.stage_updated_ms)||0;state.stopCar=d.stop_car;state.events=new Map((d.events||[]).map(e=>[e.id,e]));state.operationalUpdatedMs=Number(d.operational_updated_ms)||0;applyMileage(d.mileage);renderSignals();renderService();renderIdentity();renderStages();renderStageList();renderStopCar();renderEvents();renderSessions();renderMetrics();maybeRestoreMileage();if(!maybeRestoreOperational())cacheOperational();reconcileStageBackup();
   }
   function operationalKey(){return `tgr-v4-operational:${auth.room}`}
   function updateOperationalRevision(message){state.operationalUpdatedMs=Math.max(state.operationalUpdatedMs,Number(message.operational_updated_ms)||Date.now())}
   function cacheOperational(){
-    try{localStorage.setItem(operationalKey(),JSON.stringify({updated_ms:state.operationalUpdatedMs,events:[...state.events.values()],stages:state.stages,selected_stage_id:state.selectedStageId,stop_car:state.stopCar}))}catch{}
+    try{localStorage.setItem(operationalKey(),JSON.stringify({updated_ms:state.operationalUpdatedMs,events:[...state.events.values()],stop_car:state.stopCar}))}catch{}
   }
   function maybeRestoreOperational(){
     if(state.operationalRestored)return false;state.operationalRestored=true;
-    try{const cached=JSON.parse(localStorage.getItem(operationalKey())||'null');if(cached&&Number(cached.updated_ms)>state.operationalUpdatedMs){send({type:'operational_restore',operational:cached});toast('Restoring saved stages and incident history');return true}}catch{}
+    try{const cached=JSON.parse(localStorage.getItem(operationalKey())||'null');if(cached&&Number(cached.updated_ms)>state.operationalUpdatedMs){send({type:'operational_restore',operational:{updated_ms:cached.updated_ms,events:cached.events||[],stop_car:cached.stop_car||null}});toast('Restoring saved incident history');return true}}catch{}
     return false;
+  }
+  function stageBackupKey(){return `tgr-v4-stages:${auth.room}`}
+  function openStageBackupDb(){return new Promise((resolve,reject)=>{if(!window.indexedDB){reject(new Error('IndexedDB unavailable'));return}const request=indexedDB.open('tgr-v4-stage-backups',1);request.onupgradeneeded=()=>{if(!request.result.objectStoreNames.contains('rooms'))request.result.createObjectStore('rooms')};request.onsuccess=()=>resolve(request.result);request.onerror=()=>reject(request.error||new Error('Stage backup database failed'))})}
+  async function readStageBackup(){
+    let localCandidate=null;
+    try{const direct=JSON.parse(localStorage.getItem(stageBackupKey())||'null'),legacy=JSON.parse(localStorage.getItem(operationalKey())||'null');localCandidate=direct||(legacy&&Array.isArray(legacy.stages)?{updated_ms:Number(legacy.updated_ms)||0,stages:legacy.stages,selected_stage_id:legacy.selected_stage_id||null}:null)}catch{}
+    try{const db=await openStageBackupDb();const value=await new Promise((resolve,reject)=>{const tx=db.transaction('rooms','readonly'),request=tx.objectStore('rooms').get(auth.room);request.onsuccess=()=>resolve(request.result||null);request.onerror=()=>reject(request.error)});db.close();if(value)return value}catch{}
+    return localCandidate;
+  }
+  async function writeStageBackup(snapshot){
+    try{const db=await openStageBackupDb();await new Promise((resolve,reject)=>{const tx=db.transaction('rooms','readwrite');tx.objectStore('rooms').put(snapshot,auth.room);tx.oncomplete=resolve;tx.onerror=()=>reject(tx.error);tx.onabort=()=>reject(tx.error)});db.close();return true}catch{}
+    try{localStorage.setItem(stageBackupKey(),JSON.stringify(snapshot));return true}catch{return false}
+  }
+  function currentStageBackup(){return{updated_ms:state.stageUpdatedMs,stages:state.stages,selected_stage_id:state.selectedStageId}}
+  function saveStageBackup(){void writeStageBackup(currentStageBackup())}
+  async function reconcileStageBackup(){
+    if(state.stageBackupStarted)return;state.stageBackupStarted=true;
+    const cached=await readStageBackup();
+    if(cached&&Number(cached.updated_ms)>state.stageUpdatedMs){send({type:'stage_restore',stage_backup:cached});toast('Restoring saved stages');return}
+    await writeStageBackup(currentStageBackup());
   }
   function lastSeq(){return Math.max(0,...state.points.keys())}
   function addPoint(p){if(p?.seq)state.points.set(p.seq,p);state.lastPoint=p;state.lastGps=p?.received_ms||state.lastGps;if((p?.speed_mps||0)>=1.5)state.lastMovingMs=p.received_ms;}
