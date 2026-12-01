@@ -1,4 +1,4 @@
-# TGR-WRT Vehicle Status V4.1
+# TGR-WRT Vehicle Status V4.2
 
 Complete replacement package built directly on the working V4 project and retaining its aiohttp/WebSocket architecture.
 
@@ -25,6 +25,18 @@ Complete replacement package built directly on the working V4 project and retain
 - Separated the Leaflet zoom control from the boxed map toolbar.
 - Added visible vehicle-colour presets and Streets, Outdoor and Satellite Hybrid map-style choices.
 - Changed new-stage START and FINISH proximity defaults to 50 m.
+
+## V4.2 controlled corrections
+
+- Fully blocks text selection, copy and long-press context menus on the phone SOS and CREW OK hold buttons while preserving the 0.4-second hold, vibration and sound behavior.
+- Reduces Leaflet mouse-wheel zoom sensitivity by 50%; the +/− zoom controls are unchanged.
+- Adds persistent, timestamped map markers for CREW OK as well as SOS and automatic incidents.
+- Keeps incident markers after notification resolution and allows each marker to be deleted independently.
+- Moves notification history to a dedicated **HISTORY** dialog with Locate, Delete marker, Delete history and confirmed Clear history controls. Active notifications cannot be deleted from history.
+- Separates notification-history deletion from map-marker deletion.
+- Persists imported stage definitions, incident/notification state, markers and an outstanding STOP CAR command to SQLite, with a same-browser backup for recovery after a service restart.
+- Enlarges the three PC header status circles and labels without increasing the header height.
+- Keeps monitoring, microphone/acceleration logic, sounds and the active-alert area unchanged.
 
 ## Repository layout
 
@@ -65,7 +77,7 @@ Open `http://localhost:10000`. The default development tokens are `change-me-tra
 ## Upload to the existing GitHub repository
 
 1. Back up the current repository with **Code → Download ZIP**.
-2. Extract this V4.1 package locally.
+2. Extract this V4.2 package locally.
 3. In the existing repository, replace the root files with the root files from this package.
 4. Replace the contents of the existing `public/` folder with this package's `public/` files. Keep the folder itself.
 5. Add `README.md`, `.gitignore`, and `tests/`.
@@ -74,12 +86,12 @@ Open `http://localhost:10000`. The default development tokens are `change-me-tra
 
 The supplied `render.yaml` intentionally retains the existing service identity and environment-variable model. If your existing service already deploys from this repository, do not apply the Blueprint again.
 
-## Mileage persistence
+## Mileage and operational-state persistence
 
-V4 uses two layers:
+V4.2 uses two layers:
 
-1. The team browser stores a room-specific mileage backup and restores a newer backup after a server restart.
-2. The server stores the same ledger in SQLite at `MILEAGE_DB_PATH` (default `data/mileage.sqlite3`).
+1. The team browser stores room-specific mileage and operational-state backups and restores a newer backup after a server restart.
+2. The server stores mileage plus stages, notifications, incident markers and STOP CAR state in SQLite at `MILEAGE_DB_PATH` (default `data/mileage.sqlite3`).
 
 For server-side persistence across Render restarts, mount a Render persistent disk and set:
 
@@ -87,7 +99,7 @@ For server-side persistence across Render restarts, mount a Render persistent di
 MILEAGE_DB_PATH=/var/data/mileage.sqlite3
 ```
 
-Without a mounted disk, the browser backup still restores mileage when the same team browser reconnects. Do not clear that browser's site data during an event week. For stronger operational resilience, use the mounted-disk option and export mileage CSV periodically.
+Without a mounted disk, the same team browser can still restore mileage, stages and incident history when it reconnects. Do not clear that browser's site data during an event week. For resilience independent of one browser, use the mounted-disk option and export mileage CSV periodically.
 
 ## Post-deployment verification
 
@@ -98,14 +110,16 @@ Without a mounted disk, the browser backup still restores mileage when the same 
 5. **Stages:** Import one KML, KMZ and GPX sample; select routes, rename, show/hide, zoom, reimport and remove one stage. Test START and FINISH proximity independently.
 6. **STOP CAR:** With the car safely stationary, send STOP CAR. Verify delivery, crew acknowledgement, team acknowledgement, five-second phone return and explicit resolution. Repeat the command once to verify renewed emphasis.
 7. **Mileage:** Drive a short safe test, press ZERO, create a named session, verify TRIP/SESSION/TODAY/TOTAL behavior, edit report rows, and export CSV/PDF.
-8. **Restart:** Restart the service and verify that mileage restores from SQLite or the team-browser backup. Reimport temporary stages as expected.
+8. **Restart:** Restart the service and verify that mileage, imported stages, CREW OK/SOS/incident markers and notification history restore from SQLite or the team-browser backup.
 9. **Phone constraints:** Test Edge on the actual managed Samsung S24 with screen lock/background behavior. Browser suspension can prevent GPS, sound and STOP CAR delivery.
 10. **V4.1 layouts:** Trigger several active alerts, verify that the PC right-panel data and controls do not move, and verify that the phone crew-request area does not move SOS, CREW OK or telemetry.
 11. **Map controls:** Verify Follow active/inactive colours, manual-drag disabling, one-time Vehicle/Service/fit actions, separated zoom buttons and all three map styles.
+12. **V4.2 history and markers:** Resolve a CREW OK and SOS, verify their markers remain, delete one marker only, delete one history row only, and use Clear history to confirm active notifications are retained.
+13. **V4.2 phone/map controls:** Long-press SOS and CREW OK to confirm no text selection/copy menu appears, then confirm mouse-wheel zoom changes at half the previous sensitivity.
 
 ## Operational notes
 
-- Stage definitions remain in server memory by design; keep the original route files available.
+- Stage definitions and incident records are stored in SQLite and backed up by the team browser. Keep original route files available as an additional recovery source.
 - Daily mileage is allocated using UTC in this package. If the rally requires a different midnight boundary, set the operating process accordingly before the event.
 - Route and event history remain bounded by the existing `HISTORY_LIMIT`, `SESSION_HISTORY_LIMIT`, and `EVENT_LIMIT` settings.
 - The MapTiler URL and key are preserved from the supplied working baseline.

@@ -1,10 +1,11 @@
-"""TGR-WRT Vehicle Status V4.1.
+"""TGR-WRT Vehicle Status V4.2.
 
 The V4 server deliberately retains the V3 aiohttp/WebSocket relay architecture.
-Live route, stage definitions and alerts are room-scoped in memory. Mileage ledgers
-are backed up to SQLite and to the team browser so they can be restored after a
-service restart. This application supplements, and never replaces, official
-rally safety communications.
+Live route data remains room-scoped in memory. Mileage ledgers, stage definitions,
+notification history, incident markers and an outstanding STOP CAR command are
+backed up to SQLite and to the team browser so they can be restored after a service
+restart. This application supplements, and never replaces, official rally safety
+communications.
 """
 from __future__ import annotations
 
@@ -171,6 +172,8 @@ class EventRecord:
     acknowledged_by: str | None = None
     muted_ms: int | None = None
     resolved_ms: int | None = None
+    marker_deleted_ms: int | None = None
+    history_deleted_ms: int | None = None
 
     def wire(self) -> dict[str, Any]:
         return asdict(self)
@@ -263,6 +266,50 @@ class MileageStore:
 MILEAGE_STORE = MileageStore(MILEAGE_DB_PATH)
 
 
+class OperationalStore:
+    """SQLite-backed stages, events, markers and STOP CAR state.
+
+    The database path intentionally follows ``MILEAGE_DB_PATH`` so one mounted
+    Render disk protects both mileage and operational state.
+    """
+
+    def __init__(self, path: Path):
+        self.path = path
+        self.available = False
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with sqlite3.connect(path) as conn:
+                conn.execute("CREATE TABLE IF NOT EXISTS operational_state (room TEXT PRIMARY KEY, payload TEXT NOT NULL, updated_ms INTEGER NOT NULL)")
+            self.available = True
+        except OSError:
+            pass
+
+    def load(self, room: str) -> dict[str, Any] | None:
+        if not self.available:
+            return None
+        try:
+            with sqlite3.connect(self.path) as conn:
+                row = conn.execute("SELECT payload FROM operational_state WHERE room=?", (room,)).fetchone()
+            return json.loads(row[0]) if row else None
+        except (sqlite3.Error, json.JSONDecodeError):
+            return None
+
+    def save(self, room: str, payload: dict[str, Any]) -> None:
+        if not self.available:
+            return
+        try:
+            with sqlite3.connect(self.path) as conn:
+                conn.execute(
+                    "INSERT INTO operational_state(room,payload,updated_ms) VALUES(?,?,?) ON CONFLICT(room) DO UPDATE SET payload=excluded.payload,updated_ms=excluded.updated_ms",
+                    (room, json.dumps(payload, separators=(",", ":")), int(payload.get("updated_ms", now_ms()))),
+                )
+        except sqlite3.Error:
+            return
+
+
+OPERATIONAL_STORE = OperationalStore(MILEAGE_DB_PATH)
+
+
 @dataclass
 class RoomState:
     name: str
@@ -291,12 +338,16 @@ class RoomState:
     recorded_total_m: float = 0.0
     mileage_records: list[MileageRecord] = field(default_factory=list)
     ledger_restored: bool = False
+    operational_updated_ms: int = 0
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
     def __post_init__(self) -> None:
         saved = MILEAGE_STORE.load(self.name)
         if saved:
             self.restore_ledger(saved, allow_older=True)
+        operational = OPERATIONAL_STORE.load(self.name)
+        if operational:
+            self.restore_operational(operational, allow_older=True)
 
     def session_summaries(self) -> list[dict[str, Any]]:
         return [self.current.summary(True), *[s.summary(False) for s in reversed(self.history)]]
@@ -323,6 +374,97 @@ class RoomState:
 
     def persist(self) -> None:
         MILEAGE_STORE.save(self.name, self.mileage_payload())
+
+    def operational_payload(self) -> dict[str, Any]:
+        return {
+            "events": self.event_list(),
+            "stages": self.stage_list(),
+            "selected_stage_id": self.selected_stage_id,
+            "stop_car": self.stop_car.wire() if self.stop_car else None,
+            "updated_ms": self.operational_updated_ms,
+            "storage": "sqlite+browser" if OPERATIONAL_STORE.available else "browser-backup",
+        }
+
+    def persist_operational(self) -> None:
+        self.operational_updated_ms = max(now_ms(), self.operational_updated_ms + 1)
+        OPERATIONAL_STORE.save(self.name, self.operational_payload())
+
+    def restore_operational(self, data: dict[str, Any], *, allow_older: bool = False) -> bool:
+        """Validate and restore browser/SQLite operational state."""
+        try:
+            incoming_updated = max(0, int(data.get("updated_ms", 0)))
+        except (TypeError, ValueError):
+            return False
+        if not allow_older and incoming_updated <= self.operational_updated_ms:
+            return False
+
+        stages: dict[str, StageRecord] = {}
+        stage_order: list[str] = []
+        try:
+            for raw in data.get("stages", [])[:MAX_STAGES]:
+                sid = safe_id(raw.get("id"))
+                coords_raw = raw.get("coords")
+                if sid is None or not isinstance(coords_raw, list) or len(coords_raw) < 2:
+                    continue
+                step = max(1, math.ceil(len(coords_raw) / MAX_STAGE_POINTS))
+                coords = [
+                    [bounded_number(item[0], -90, 90, "stage latitude"), bounded_number(item[1], -180, 180, "stage longitude")]
+                    for item in coords_raw[::step] if isinstance(item, list) and len(item) >= 2
+                ]
+                if len(coords) < 2:
+                    continue
+                stage = StageRecord(
+                    id=sid, name=str(raw.get("name") or "Stage")[:80], filename=str(raw.get("filename") or "stage")[:160],
+                    coords=coords, length_m=route_length_m(coords), visible=bool(raw.get("visible", True)),
+                    start_enabled=bool(raw.get("start_enabled", True)), start_distance_m=bounded_number(raw.get("start_distance_m", 50), 10, 10_000, "start distance"),
+                    finish_enabled=bool(raw.get("finish_enabled", True)), finish_distance_m=bounded_number(raw.get("finish_distance_m", 50), 10, 10_000, "finish distance"),
+                )
+                stages[sid] = stage
+                stage_order.append(sid)
+        except (TypeError, ValueError):
+            return False
+
+        events: dict[str, EventRecord] = {}
+        event_order: deque[str] = deque()
+        event_fields = {field_name for field_name in EventRecord.__dataclass_fields__}
+        try:
+            for raw in list(reversed(data.get("events", [])[:EVENT_LIMIT])):
+                if not isinstance(raw, dict):
+                    continue
+                event_id = safe_id(raw.get("id"))
+                kind = raw.get("kind")
+                if event_id is None or not isinstance(kind, str) or not kind:
+                    continue
+                clean = {key: raw.get(key) for key in event_fields if key in raw}
+                clean.update({"id": event_id, "kind": kind[:80], "created_ms": int(raw.get("created_ms", 0)), "source": str(raw.get("source", "restored"))[:80]})
+                event = EventRecord(**clean)
+                events[event_id] = event
+                event_order.append(event_id)
+        except (TypeError, ValueError):
+            return False
+
+        stop_car = None
+        raw_stop = data.get("stop_car")
+        if isinstance(raw_stop, dict) and safe_id(raw_stop.get("id")):
+            try:
+                stop_car = StopCarState(
+                    id=raw_stop["id"], sent_ms=int(raw_stop.get("sent_ms", 0)),
+                    delivered_ms=raw_stop.get("delivered_ms"), crew_ack_ms=raw_stop.get("crew_ack_ms"),
+                    team_ack_ms=raw_stop.get("team_ack_ms"), resolved_ms=raw_stop.get("resolved_ms"),
+                    repeat_count=max(1, int(raw_stop.get("repeat_count", 1))),
+                )
+            except (TypeError, ValueError):
+                stop_car = None
+
+        self.stages, self.stage_order = stages, stage_order
+        selected = safe_id(data.get("selected_stage_id"))
+        self.selected_stage_id = selected if selected in stages else (stage_order[0] if stage_order else None)
+        self.events, self.event_order = events, event_order
+        self.stop_car = stop_car
+        self.operational_updated_ms = incoming_updated
+        if not allow_older:
+            self.persist_operational()
+        return True
 
     def restore_ledger(self, data: dict[str, Any], *, allow_older: bool = False) -> None:
         try:
@@ -386,6 +528,7 @@ class RoomState:
         self.event_order.append(event.id)
         while len(self.event_order) > EVENT_LIMIT:
             self.events.pop(self.event_order.popleft(), None)
+        self.persist_operational()
 
     def event_list(self) -> list[dict[str, Any]]:
         return [self.events[eid].wire() for eid in reversed(self.event_order) if eid in self.events]
@@ -542,6 +685,7 @@ def room_state_payload(room: RoomState) -> dict[str, Any]:
         "monitoring": room.monitoring, "service": room.service, "service_inside": room.service_inside,
         "identity": room.identity, "stages": room.stage_list(), "selected_stage_id": room.selected_stage_id,
         "stop_car": room.stop_car.wire() if room.stop_car else None,
+        "operational_updated_ms": room.operational_updated_ms,
         "mileage": room.mileage_payload(), "tracker_online": bool(room.trackers),
     }
 
@@ -581,10 +725,12 @@ async def handle_tracker_event(ws: web.WebSocketResponse, room: RoomState, data:
             if pending.kind == "status_request" and pending.resolved_ms is None:
                 pending.resolved_ms = stamp
                 answered_requests.append(pending)
+        if answered_requests:
+            room.persist_operational()
     await send_json(ws, {"type": "event_delivery", "event_id": event_id, "delivered": True, "duplicate": False, "server_time_ms": now_ms()})
-    await broadcast(room.viewers, {"type": "event_created", "event": event.wire()})
+    await broadcast(room.viewers, {"type": "event_created", "event": event.wire(), "operational_updated_ms": room.operational_updated_ms})
     for answered in answered_requests:
-        await broadcast(room.viewers, {"type": "event_updated", "event": answered.wire(), "action": "crew_response"})
+        await broadcast(room.viewers, {"type": "event_updated", "event": answered.wire(), "action": "crew_response", "operational_updated_ms": room.operational_updated_ms})
 
 
 async def handle_tracker_message(ws: web.WebSocketResponse, room: RoomState, data: dict[str, Any]) -> None:
@@ -599,7 +745,8 @@ async def handle_tracker_message(ws: web.WebSocketResponse, room: RoomState, dat
                 room.stop_car.delivered_ms = stamp
             if kind == "stop_car_crew_ack" and room.stop_car.crew_ack_ms is None:
                 room.stop_car.crew_ack_ms = stamp
-            await broadcast(room.viewers, {"type": "stop_car_updated", "stop_car": room.stop_car.wire()})
+            room.persist_operational()
+            await broadcast(room.viewers, {"type": "stop_car_updated", "stop_car": room.stop_car.wire(), "operational_updated_ms": room.operational_updated_ms})
             await send_json(ws, {"type": "stop_car_updated", "stop_car": room.stop_car.wire()})
         return
     if kind != "position":
@@ -631,7 +778,7 @@ async def handle_tracker_message(ws: web.WebSocketResponse, room: RoomState, dat
         payload = {"type": "telemetry", "session_id": room.current.id, "accepted": False, "filter_reason": reason, "last_gps_received_ms": room.last_gps_received_ms, "speed_mps": raw.get("speed_mps"), "accuracy": raw.get("accuracy"), "gps_time_ms": raw.get("gps_time_ms"), "battery_pct": raw.get("battery_pct"), "noise_dbfs": raw.get("noise_dbfs"), "noise_active": raw.get("noise_active"), "accel_g": raw.get("accel_g"), "motion_active": raw.get("motion_active"), "session": summary, "mileage": room.mileage_payload()}
     await broadcast(room.viewers, payload)
     for event in ([service_event] if service_event else []) + stage_events:
-        await broadcast(room.viewers, {"type": "event_created", "event": event.wire()})
+        await broadcast(room.viewers, {"type": "event_created", "event": event.wire(), "operational_updated_ms": room.operational_updated_ms})
         await broadcast(room.trackers, {"type": "event_created", "event": event.wire()})
 
 
@@ -690,7 +837,7 @@ def validate_stage(raw: dict[str, Any], filename: str) -> StageRecord:
 async def handle_event_action(room: RoomState, data: dict[str, Any]) -> None:
     event = room.events.get(safe_id(data.get("event_id")) or "")
     action = data.get("action")
-    if event is None or action not in {"acknowledge", "mute", "resolve", "delete_marker"}:
+    if event is None or action not in {"acknowledge", "mute", "resolve", "delete_marker", "delete_history"}:
         raise ValueError("invalid event action")
     stamp = now_ms()
     if action == "acknowledge" and event.acknowledged_ms is None:
@@ -700,8 +847,18 @@ async def handle_event_action(room: RoomState, data: dict[str, Any]) -> None:
     elif action == "resolve" and event.resolved_ms is None:
         event.resolved_ms = stamp
     elif action == "delete_marker":
-        event.lat = event.lon = None
-    payload = {"type": "event_updated", "event": event.wire(), "action": action}
+        event.marker_deleted_ms = event.marker_deleted_ms or stamp
+    elif action == "delete_history":
+        still_active = (
+            (event.kind in {"crew_sos", "possible_incident"} and event.resolved_ms is None)
+            or (event.kind == "crew_ok" and event.acknowledged_ms is None)
+            or (event.kind == "status_request" and event.resolved_ms is None)
+        )
+        if still_active:
+            raise ValueError("active notifications cannot be deleted from history")
+        event.history_deleted_ms = event.history_deleted_ms or stamp
+    room.persist_operational()
+    payload = {"type": "event_updated", "event": event.wire(), "action": action, "operational_updated_ms": room.operational_updated_ms}
     await broadcast(room.viewers, payload)
     await broadcast(room.trackers, payload)
     if action == "acknowledge":
@@ -729,9 +886,37 @@ async def handle_viewer_message(ws: web.WebSocketResponse, room: RoomState, data
             await broadcast(room.trackers, {**room_state_payload(room), "type": "session_started"}); return
         elif kind == "event_action":
             await handle_event_action(room, data); return
+        elif kind == "clear_notification_history":
+            stamp = now_ms()
+            changed: list[EventRecord] = []
+            skipped = 0
+            for event in room.events.values():
+                still_active = (
+                    (event.kind in {"crew_sos", "possible_incident"} and event.resolved_ms is None)
+                    or (event.kind == "crew_ok" and event.acknowledged_ms is None)
+                    or (event.kind == "status_request" and event.resolved_ms is None)
+                )
+                if still_active:
+                    skipped += 1
+                elif event.history_deleted_ms is None:
+                    event.history_deleted_ms = stamp
+                    changed.append(event)
+            room.persist_operational()
+            await broadcast(room.viewers, {
+                "type": "notification_history_cleared", "events": [event.wire() for event in changed],
+                "skipped_active": skipped, "operational_updated_ms": room.operational_updated_ms,
+            }); return
+        elif kind == "operational_restore":
+            operational = data.get("operational")
+            if not isinstance(operational, dict) or not room.restore_operational(operational):
+                raise ValueError("operational backup is not newer than server state")
+            await broadcast(room.viewers, room_state_payload(room))
+            if room.stop_car and room.stop_car.resolved_ms is None:
+                await broadcast(room.trackers, {"type": "control_message", "control": "stop_car", "stop_car": room.stop_car.wire()})
+            return
         elif kind == "request_status":
             event = make_event(room, "status_request", "team")
-            await broadcast(room.viewers, {"type": "event_created", "event": event.wire()})
+            await broadcast(room.viewers, {"type": "event_created", "event": event.wire(), "operational_updated_ms": room.operational_updated_ms})
             await broadcast(room.trackers, {"type": "control_message", "control": "request_status", "event": event.wire()}); return
         elif kind == "monitoring_update":
             update_monitoring(room, data)
@@ -766,7 +951,8 @@ async def handle_viewer_message(ws: web.WebSocketResponse, room: RoomState, data
                 else:
                     room.stage_order.append(stage.id)
             room.selected_stage_id = imported[0].id
-            await broadcast(room.viewers, {"type": "stages_updated", "stages": room.stage_list(), "selected_stage_id": room.selected_stage_id}); return
+            room.persist_operational()
+            await broadcast(room.viewers, {"type": "stages_updated", "stages": room.stage_list(), "selected_stage_id": room.selected_stage_id, "operational_updated_ms": room.operational_updated_ms}); return
         elif kind == "stage_action":
             sid, action = safe_id(data.get("stage_id")), data.get("action")
             stage = room.stages.get(sid or "")
@@ -786,24 +972,28 @@ async def handle_viewer_message(ws: web.WebSocketResponse, room: RoomState, data
                 stage.start_distance_m = bounded_number(data.get("start_distance_m"), 10, 10_000, "start distance")
                 stage.finish_distance_m = bounded_number(data.get("finish_distance_m"), 10, 10_000, "finish distance")
             else: raise ValueError("invalid stage action")
-            await broadcast(room.viewers, {"type": "stages_updated", "stages": room.stage_list(), "selected_stage_id": room.selected_stage_id}); return
+            room.persist_operational()
+            await broadcast(room.viewers, {"type": "stages_updated", "stages": room.stage_list(), "selected_stage_id": room.selected_stage_id, "operational_updated_ms": room.operational_updated_ms}); return
         elif kind == "stop_car_send":
             if room.stop_car and room.stop_car.resolved_ms is None:
                 room.stop_car.sent_ms, room.stop_car.delivered_ms, room.stop_car.crew_ack_ms, room.stop_car.team_ack_ms = now_ms(), None, None, None
                 room.stop_car.repeat_count += 1
             else: room.stop_car = StopCarState(id=new_id("stopcar"), sent_ms=now_ms())
-            payload = {"type": "stop_car_updated", "stop_car": room.stop_car.wire()}
+            room.persist_operational()
+            payload = {"type": "stop_car_updated", "stop_car": room.stop_car.wire(), "operational_updated_ms": room.operational_updated_ms}
             await broadcast(room.viewers, payload)
             await broadcast(room.trackers, {"type": "control_message", "control": "stop_car", "stop_car": room.stop_car.wire()}); return
         elif kind == "stop_car_team_ack":
             if not room.stop_car or data.get("command_id") != room.stop_car.id or not room.stop_car.crew_ack_ms: raise ValueError("crew acknowledgement is required")
             room.stop_car.team_ack_ms = room.stop_car.team_ack_ms or now_ms()
-            payload = {"type": "stop_car_updated", "stop_car": room.stop_car.wire()}
+            room.persist_operational()
+            payload = {"type": "stop_car_updated", "stop_car": room.stop_car.wire(), "operational_updated_ms": room.operational_updated_ms}
             await broadcast(room.viewers, payload); await broadcast(room.trackers, payload); return
         elif kind == "stop_car_resolve":
             if not room.stop_car or data.get("command_id") != room.stop_car.id: raise ValueError("STOP CAR command not found")
             room.stop_car.resolved_ms = now_ms()
-            payload = {"type": "stop_car_updated", "stop_car": room.stop_car.wire()}
+            room.persist_operational()
+            payload = {"type": "stop_car_updated", "stop_car": room.stop_car.wire(), "operational_updated_ms": room.operational_updated_ms}
             await broadcast(room.viewers, payload); await broadcast(room.trackers, payload); return
         elif kind == "mileage_record_action":
             action, rid = data.get("action"), safe_id(data.get("record_id"))
@@ -969,7 +1159,7 @@ async def security_headers(request: web.Request, handler: Any) -> web.StreamResp
 
 
 async def health(_: web.Request) -> web.Response:
-    return web.json_response({"ok": True, "version": "4.0", "rooms": len(ROOMS), "mileage_store": MILEAGE_STORE.available, "time_ms": now_ms()})
+    return web.json_response({"ok": True, "version": "4.2", "rooms": len(ROOMS), "mileage_store": MILEAGE_STORE.available, "operational_store": OPERATIONAL_STORE.available, "time_ms": now_ms()})
 
 
 async def index(_: web.Request) -> web.FileResponse:
