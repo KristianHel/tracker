@@ -1,0 +1,33 @@
+TGR-WRT Vehicle Status V4.3.1 - Verification Record
+====================================================
+
+Baseline
+--------
+TGR-WRT-Vehicle-Status-V4.3-Google-Earth-Pro-Complete.zip
+SHA-256: 6171bff1ec5191badf98c787b7c140c2dab90f17db43355ec6710ca4782c3c4b
+
+Targeted correction
+-------------------
+- Replaced the remote Google icon dependency with an authenticated, application-served PNG marker.
+- The PNG marker contains the selected vehicle initials in white inside the selected vehicle colour.
+- Added stable vehicle Placemark and Point IDs and explicit visibility.
+- Removed the vehicle TimeStamp primitive to avoid Google Earth time-filter hiding; retained the UTC timestamp in the description and ExtendedData.
+- Set the downloaded Network Link to Fly to View OFF and View-Based Refresh to Never while retaining the two-second interval refresh.
+- Added dynamic NetworkLinkControl LookAt output only while Camera Follow is ON.
+- Left the GPS trail, tracker data, MapTiler, mileage, sessions, stages, events, STOP CAR, persistence, sharing and revocation unchanged.
+
+Verification completed
+----------------------
+- 22/22 Python unit and aiohttp integration tests passed.
+- Added tests for the self-contained PNG, stable/visible marker, absence of TimeStamp, free-camera Network Link settings and authenticated icon retrieval.
+- Python compilation passed for app.py and tests/test_v4.py.
+- JavaScript syntax passed for viewer.js, tracker.js and launcher.js.
+- Generated KML parsed successfully as XML.
+- The marker endpoint returned authenticated image/png data with a valid PNG signature.
+- The two-second interval refresh, trail, stage, SERVICE, share authentication, hashed-secret storage and revocation tests passed.
+- Existing V4.2/V4.3 GPS, SOS/CREW OK, STOP CAR, stage, mileage, history and persistence regression tests passed.
+- Package manifest and ZIP integrity were regenerated and verified after the correction.
+
+Operational boundary
+--------------------
+No live GitHub repository or Render service was modified. Google Earth Pro rendering must still be checked after deployment on the target Windows computer. This remains a supplementary viewer, not a safety-critical channel.

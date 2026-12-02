@@ -1,6 +1,6 @@
-# TGR-WRT Vehicle Status V4.3
+# TGR-WRT Vehicle Status V4.3.1
 
-Complete GitHub replacement package built from the latest working V4.2 repaired baseline. V4.3 adds only the agreed Google Earth Pro read-only live view; the existing aiohttp/WebSocket tracker, phone, MapTiler, alerts, stages, mileage and Render architecture are retained.
+Complete GitHub replacement package built from the verified V4.3 package. V4.3.1 applies only the targeted Google Earth vehicle-marker and free-camera correction; the existing aiohttp/WebSocket tracker, phone, MapTiler, alerts, stages, mileage and Render architecture are retained.
 
 > **Safety:** This browser application is a supplementary monitoring aid. It does not replace official rally safety, radio, emergency, or event-control procedures. Delivery cannot be guaranteed when a browser is suspended, a phone is locked, or network service is unavailable.
 
@@ -59,6 +59,15 @@ Complete GitHub replacement package built from the latest working V4.2 repaired 
 - Adds optional Google Earth camera following, OFF by default. When enabled, the refreshed feed includes a vehicle `LookAt`; Google Earth Pro controls the actual camera transition.
 - Stores Google Earth share records and display settings in the existing SQLite file. Mount the same persistent Render disk already recommended for V4.2 to keep shares and settings across service restarts.
 
+## V4.3.1 targeted Google Earth correction
+
+- Replaces the remote Google icon dependency with a marker PNG generated and served by this application. The marker is a coloured circle with the selected vehicle initials embedded in white.
+- Gives the live vehicle Placemark and Point stable IDs and explicit visibility.
+- Removes the vehicle `TimeStamp` primitive that could place the refreshed marker behind Google Earth's time filtering; the UTC GPS timestamp remains in the description and ExtendedData.
+- Downloads Network Links with **Fly to View disabled**, interval refresh retained at two seconds, and view-based refresh explicitly disabled. Panning, tilting, rotating or zooming therefore does not trigger a refresh or pull the camera back when Camera Follow is OFF.
+- Uses a refreshed `NetworkLinkControl` LookAt only while Camera Follow is ON. Turning it OFF removes camera instructions from subsequent live responses while the vehicle marker and trail continue to refresh.
+- Does not change GPS acceptance, the Google Earth trail, MapTiler, mileage, sessions, stages, alerts, STOP CAR, persistence, sharing or revocation.
+
 ## Repository layout
 
 ```text
@@ -98,7 +107,7 @@ Open `http://localhost:10000`. The default development tokens are `change-me-tra
 ## Upload to the existing GitHub repository
 
 1. Back up the current repository with **Code → Download ZIP**.
-2. Extract this V4.3 package locally.
+2. Extract this V4.3.1 package locally.
 3. In the existing repository, replace the root files with the root files from this package.
 4. Replace the contents of the existing `public/` folder with this package's `public/` files. Keep the folder itself.
 5. Add `README.md`, `.gitignore`, and `tests/`.
@@ -109,7 +118,7 @@ The supplied `render.yaml` intentionally retains the existing service identity a
 
 ## Mileage, operational-state and Google Earth persistence
 
-V4.3 retains the two V4.2 recovery layers and adds a separate server-side Google Earth store:
+V4.3.1 retains the two V4.2 recovery layers and the V4.3 server-side Google Earth store:
 
 1. The team browser stores room-specific mileage and operational-state backups. Stage definitions use a separate IndexedDB backup (with localStorage fallback) and a separate revision so they can be restored safely after a server restart.
 2. The server stores mileage plus stages, notifications, incident markers and STOP CAR state in SQLite at `MILEAGE_DB_PATH` (default `data/mileage.sqlite3`).

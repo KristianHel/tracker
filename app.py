@@ -1,4 +1,4 @@
-"""TGR-WRT Vehicle Status V4.3.
+"""TGR-WRT Vehicle Status V4.3.1.
 
 The V4 server deliberately retains the V3 aiohttp/WebSocket relay architecture.
 Live route data remains room-scoped in memory. Mileage ledgers, stage definitions,
@@ -20,9 +20,11 @@ import os
 import re
 import secrets
 import sqlite3
+import struct
 import time
 import uuid
 import zipfile
+import zlib
 from collections import deque
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
@@ -1349,22 +1351,102 @@ def service_polygon(service: dict[str, Any], points: int = 72) -> list[tuple[flo
     return coords
 
 
-def google_earth_kml(room: RoomState) -> str:
+VEHICLE_ICON_FONT = {
+    "0": (14, 17, 19, 21, 25, 17, 14), "1": (4, 12, 4, 4, 4, 4, 14),
+    "2": (14, 17, 1, 2, 4, 8, 31), "3": (30, 1, 1, 14, 1, 1, 30),
+    "4": (2, 6, 10, 18, 31, 2, 2), "5": (31, 16, 16, 30, 1, 1, 30),
+    "6": (14, 16, 16, 30, 17, 17, 14), "7": (31, 1, 2, 4, 8, 8, 8),
+    "8": (14, 17, 17, 14, 17, 17, 14), "9": (14, 17, 17, 15, 1, 1, 14),
+    "A": (14, 17, 17, 31, 17, 17, 17), "B": (30, 17, 17, 30, 17, 17, 30),
+    "C": (14, 17, 16, 16, 16, 17, 14), "D": (30, 17, 17, 17, 17, 17, 30),
+    "E": (31, 16, 16, 30, 16, 16, 31), "F": (31, 16, 16, 30, 16, 16, 16),
+    "G": (14, 17, 16, 23, 17, 17, 15), "H": (17, 17, 17, 31, 17, 17, 17),
+    "I": (14, 4, 4, 4, 4, 4, 14), "J": (7, 2, 2, 2, 2, 18, 12),
+    "K": (17, 18, 20, 24, 20, 18, 17), "L": (16, 16, 16, 16, 16, 16, 31),
+    "M": (17, 27, 21, 21, 17, 17, 17), "N": (17, 25, 21, 19, 17, 17, 17),
+    "O": (14, 17, 17, 17, 17, 17, 14), "P": (30, 17, 17, 30, 16, 16, 16),
+    "Q": (14, 17, 17, 17, 21, 18, 13), "R": (30, 17, 17, 30, 20, 18, 17),
+    "S": (15, 16, 16, 14, 1, 1, 30), "T": (31, 4, 4, 4, 4, 4, 4),
+    "U": (17, 17, 17, 17, 17, 17, 14), "V": (17, 17, 17, 17, 17, 10, 4),
+    "W": (17, 17, 17, 21, 21, 21, 10), "X": (17, 17, 10, 4, 10, 17, 17),
+    "Y": (17, 17, 10, 4, 4, 4, 4), "Z": (31, 1, 2, 4, 8, 16, 31),
+}
+
+
+def vehicle_icon_png(initials: str, css_color: str, size: int = 64) -> bytes:
+    """Build a self-contained PNG marker so Google Earth never depends on a remote icon host."""
+    match = re.fullmatch(r"#([0-9a-fA-F]{6})", css_color or "")
+    color_hex = match.group(1) if match else "e31937"
+    fill = tuple(int(color_hex[index:index + 2], 16) for index in (0, 2, 4))
+    pixels = bytearray(size * size * 4)
+
+    def set_pixel(x: int, y: int, rgba: tuple[int, int, int, int]) -> None:
+        if 0 <= x < size and 0 <= y < size:
+            offset = (y * size + x) * 4
+            pixels[offset:offset + 4] = bytes(rgba)
+
+    centre = size // 2
+    for y in range(size):
+        for x in range(size):
+            shadow_distance = (x - (centre + 2)) ** 2 + (y - (centre + 3)) ** 2
+            distance = (x - centre) ** 2 + (y - centre) ** 2
+            if shadow_distance <= 29 ** 2:
+                set_pixel(x, y, (0, 0, 0, 90))
+            if distance <= 28 ** 2:
+                set_pixel(x, y, (255, 255, 255, 255))
+            if distance <= 24 ** 2:
+                set_pixel(x, y, (*fill, 255))
+
+    text = "".join(char for char in str(initials).upper()[:3] if char in VEHICLE_ICON_FONT) or "EE"
+    scale = 5 if len(text) == 1 else 4 if len(text) == 2 else 3
+    spacing = scale
+    text_width = len(text) * 5 * scale + (len(text) - 1) * spacing
+    x_start = (size - text_width) // 2
+    y_start = (size - 7 * scale) // 2
+    for char_index, char in enumerate(text):
+        char_x = x_start + char_index * (5 * scale + spacing)
+        for row_index, row_bits in enumerate(VEHICLE_ICON_FONT[char]):
+            for column in range(5):
+                if row_bits & (1 << (4 - column)):
+                    for dy in range(scale):
+                        for dx in range(scale):
+                            set_pixel(char_x + column * scale + dx, y_start + row_index * scale + dy, (255, 255, 255, 255))
+
+    raw = b"".join(b"\x00" + bytes(pixels[row * size * 4:(row + 1) * size * 4]) for row in range(size))
+
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        return struct.pack("!I", len(data)) + kind + data + struct.pack("!I", zlib.crc32(kind + data) & 0xFFFFFFFF)
+
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack("!IIBBBBB", size, size, 8, 6, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(raw, 9)) + chunk(b"IEND", b"")
+
+
+def google_earth_kml(room: RoomState, icon_href: str | None = None) -> str:
     latest = room.current.latest
     identity = room.identity or DEFAULT_IDENTITY
-    marker_color = kml_color(identity.get("color", "#e31937"))
     initials = html.escape(identity.get("initials", "EE"))
+    icon_href = html.escape(icon_href or "https://maps.google.com/mapfiles/kml/shapes/placemark_circle.png", quote=True)
     fragments = [
         '<?xml version="1.0" encoding="UTF-8"?>',
-        '<kml xmlns="http://www.opengis.net/kml/2.2"><Document>',
+        '<kml xmlns="http://www.opengis.net/kml/2.2">',
+    ]
+    if latest and room.google_earth.get("follow_enabled"):
+        heading = latest.heading if latest.heading is not None else 0.0
+        fragments.append(
+            '<NetworkLinkControl><minRefreshPeriod>1</minRefreshPeriod>'
+            f'<LookAt><longitude>{latest.lon:.8f}</longitude><latitude>{latest.lat:.8f}</latitude>'
+            f'<altitude>0</altitude><heading>{heading:.1f}</heading><tilt>45</tilt><range>600</range>'
+            '<altitudeMode>relativeToGround</altitudeMode></LookAt></NetworkLinkControl>'
+        )
+    fragments.extend([
+        '<Document><visibility>1</visibility>',
         f'<name>TGR-WRT Live Vehicle {initials}</name>',
-        f'<Style id="vehicle"><IconStyle><color>{marker_color}</color><scale>1.25</scale><Icon><href>http://maps.google.com/mapfiles/kml/shapes/placemark_circle.png</href></Icon></IconStyle><LabelStyle><color>{marker_color}</color><scale>1.15</scale></LabelStyle></Style>',
+        f'<Style id="vehicle"><IconStyle><scale>0.75</scale><Icon><href>{icon_href}</href></Icon><hotSpot x="0.5" y="0.5" xunits="fraction" yunits="fraction"/></IconStyle><LabelStyle><scale>0</scale></LabelStyle></Style>',
         '<Style id="trail"><LineStyle><color>ff0000ff</color><width>4</width></LineStyle></Style>',
         '<Style id="stage"><LineStyle><color>ffff7600</color><width>5</width></LineStyle></Style>',
         '<Style id="start"><IconStyle><color>ff42b749</color><scale>1.1</scale><Icon><href>http://maps.google.com/mapfiles/kml/paddle/grn-circle.png</href></Icon></IconStyle></Style>',
         '<Style id="finish"><IconStyle><color>ffffffff</color><scale>1.1</scale><Icon><href>http://maps.google.com/mapfiles/kml/paddle/wht-stars.png</href></Icon></IconStyle></Style>',
         '<Style id="service"><LineStyle><color>ff4f9329</color><width>3</width></LineStyle><PolyStyle><color>554f9329</color></PolyStyle></Style>',
-    ]
+    ])
     if latest:
         stamp = iso_timestamp(latest.gps_time_ms or latest.received_ms)
         phone_state = "Phone online" if room.trackers else "Phone offline · last known position"
@@ -1373,16 +1455,11 @@ def google_earth_kml(room: RoomState) -> str:
             f"Coordinates: {latest.lat:.6f}, {latest.lon:.6f}\n"
             f"Accuracy: {latest.accuracy:.1f} m"
         )
-        if room.google_earth.get("follow_enabled"):
-            heading = latest.heading if latest.heading is not None else 0.0
-            fragments.append(
-                f'<LookAt><longitude>{latest.lon:.8f}</longitude><latitude>{latest.lat:.8f}</latitude>'
-                f'<altitude>0</altitude><heading>{heading:.1f}</heading><tilt>45</tilt><range>600</range>'
-                '<altitudeMode>relativeToGround</altitudeMode></LookAt>'
-            )
         fragments.append(
-            f'<Placemark><name>{initials}</name><description>{description}</description><styleUrl>#vehicle</styleUrl>'
-            f'<TimeStamp><when>{stamp}</when></TimeStamp><Point><altitudeMode>clampToGround</altitudeMode>'
+            f'<Placemark id="tgr-wrt-live-vehicle"><name>{initials}</name><visibility>1</visibility>'
+            f'<description>{description}</description><styleUrl>#vehicle</styleUrl>'
+            f'<ExtendedData><Data name="gps_timestamp"><value>{stamp}</value></Data></ExtendedData>'
+            f'<Point id="tgr-wrt-live-vehicle-point"><altitudeMode>clampToGround</altitudeMode>'
             f'<coordinates>{latest.lon:.8f},{latest.lat:.8f},0</coordinates></Point></Placemark>'
         )
     else:
@@ -1470,8 +1547,10 @@ async def google_earth_network_link(request: web.Request) -> web.Response:
     content = (
         '<?xml version="1.0" encoding="UTF-8"?>'
         '<kml xmlns="http://www.opengis.net/kml/2.2"><Document>'
-        f'<name>{name}</name><NetworkLink><name>{name}</name><open>1</open><flyToView>1</flyToView><Link>'
+        f'<name>{name}</name><NetworkLink><name>{name}</name><visibility>1</visibility><open>1</open>'
+        '<refreshVisibility>0</refreshVisibility><flyToView>0</flyToView><Link>'
         f'<href>{href}</href><refreshMode>onInterval</refreshMode><refreshInterval>{GOOGLE_EARTH_REFRESH_SECONDS}</refreshInterval>'
+        '<viewRefreshMode>never</viewRefreshMode>'
         '</Link></NetworkLink></Document></kml>'
     )
     response = web.Response(text=content, content_type="application/vnd.google-earth.kml+xml")
@@ -1480,8 +1559,19 @@ async def google_earth_network_link(request: web.Request) -> web.Response:
 
 
 async def google_earth_live(request: web.Request) -> web.Response:
+    room, token = google_earth_shared_room(request)
+    icon_href = (
+        f"{request_origin(request)}/api/google-earth/vehicle-icon.png?"
+        f"room={quote(room.name)}&key={quote(token)}"
+    )
+    return web.Response(text=google_earth_kml(room, icon_href), content_type="application/vnd.google-earth.kml+xml")
+
+
+async def google_earth_vehicle_icon(request: web.Request) -> web.Response:
     room, _ = google_earth_shared_room(request)
-    return web.Response(text=google_earth_kml(room), content_type="application/vnd.google-earth.kml+xml")
+    identity = room.identity or DEFAULT_IDENTITY
+    image = vehicle_icon_png(identity.get("initials", "EE"), identity.get("color", "#e31937"))
+    return web.Response(body=image, content_type="image/png")
 
 
 async def websocket_handler(request: web.Request) -> web.WebSocketResponse:
@@ -1544,7 +1634,7 @@ async def security_headers(request: web.Request, handler: Any) -> web.StreamResp
 
 
 async def health(_: web.Request) -> web.Response:
-    return web.json_response({"ok": True, "version": "4.3", "rooms": len(ROOMS), "mileage_store": MILEAGE_STORE.available, "operational_store": OPERATIONAL_STORE.available, "google_earth_store": GOOGLE_EARTH_STORE.available, "time_ms": now_ms()})
+    return web.json_response({"ok": True, "version": "4.3.1", "rooms": len(ROOMS), "mileage_store": MILEAGE_STORE.available, "operational_store": OPERATIONAL_STORE.available, "google_earth_store": GOOGLE_EARTH_STORE.available, "time_ms": now_ms()})
 
 
 async def index(_: web.Request) -> web.FileResponse:
@@ -1560,6 +1650,7 @@ def create_app() -> web.Application:
     app.router.add_delete("/api/google-earth/shares/{share_id}", google_earth_revoke)
     app.router.add_get("/api/google-earth/network-link.kml", google_earth_network_link)
     app.router.add_get("/api/google-earth/live.kml", google_earth_live)
+    app.router.add_get("/api/google-earth/vehicle-icon.png", google_earth_vehicle_icon)
     app.router.add_get("/ws", websocket_handler)
     app.router.add_get("/", index)
     app.router.add_static("/", PUBLIC_DIR, show_index=False)
