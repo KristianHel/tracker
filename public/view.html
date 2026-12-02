@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#090b0e">
-  <title>Live map | TGR-WRT Vehicle Status V4.2</title>
+  <title>Live map | TGR-WRT Vehicle Status V4.3</title>
   <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"><link rel="stylesheet" href="/styles.css">
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" defer></script>
   <script src="https://unpkg.com/jspdf@2.5.1/dist/jspdf.umd.min.js" defer></script>
@@ -10,9 +10,9 @@
 </head>
 <body class="viewer-page">
   <header class="app-header">
-    <div class="brand"><img src="/tgr-wrt-wordmark.svg" alt="TGR-WRT"><span>VEHICLE STATUS <b>V4.2</b></span></div>
+    <div class="brand"><img src="/tgr-wrt-wordmark.svg" alt="TGR-WRT"><span>VEHICLE STATUS <b>V4.3</b></span></div>
     <div class="header-signals" aria-label="Connection status"><span><i id="server-dot" class="signal-light red"></i><b id="server-status">OFFLINE</b></span><span><i id="tracker-dot" class="signal-light red"></i><b id="tracker-status">PHONE OFFLINE</b></span><span><i id="gps-dot" class="signal-light red"></i><b id="gps-status">GPS STALE</b></span></div>
-    <div class="header-actions"><button id="notification-history-open" class="compact-button" type="button">HISTORY <span id="notification-count" class="header-count">0</span></button><button id="stages-open" class="compact-button" type="button">STAGES</button><button id="system-check-open" class="compact-button" type="button">SYSTEM CHECK</button><button id="settings-open" class="icon-button" type="button" aria-label="Open settings">⚙</button></div>
+    <div class="header-actions"><button id="notification-history-open" class="compact-button" type="button">HISTORY <span id="notification-count" class="header-count">0</span></button><button id="stages-open" class="compact-button" type="button">STAGES</button><button id="google-earth-open" class="compact-button" type="button">GOOGLE EARTH</button><button id="system-check-open" class="compact-button" type="button">SYSTEM CHECK</button><button id="settings-open" class="icon-button" type="button" aria-label="Open settings">⚙</button></div>
   </header>
   <main class="operations-layout">
     <section class="map-stage">
@@ -51,6 +51,12 @@
   <dialog id="system-check-dialog" class="settings-dialog"><form method="dialog"><header><div><span class="eyebrow">PRE-EVENT</span><h2>System check</h2></div><button class="icon-button" value="cancel">×</button></header><div id="system-check-list" class="check-list"></div><fieldset><legend>Sound checks</legend><div class="button-row"><button id="check-info-sound" class="secondary" type="button">Test notification</button><button id="check-alarm-sound" class="danger-ghost" type="button">Test alarm</button></div><p class="note">Sounds play only when you press Test.</p></fieldset></form></dialog>
 
   <dialog id="notification-history-dialog" class="settings-dialog wide-dialog"><form method="dialog"><header><div><span class="eyebrow">NOTIFICATIONS</span><h2>Notification history</h2></div><button class="icon-button" value="cancel">×</button></header><div class="history-toolbar"><p class="note">History and map markers are managed separately. Active notifications cannot be deleted here.</p><button id="clear-notification-history" class="danger-ghost" type="button">Clear history</button></div><div id="notification-history" class="notification-history-dialog"><p class="empty">No notifications.</p></div></form></dialog>
+
+  <dialog id="google-earth-dialog" class="settings-dialog"><form method="dialog"><header><div><span class="eyebrow">READ-ONLY LIVE VIEW</span><h2>Google Earth Pro</h2></div><button class="icon-button" value="cancel">×</button></header>
+    <fieldset><legend>Google Earth display</legend><label class="switch-row"><span>Show GPS trail<small>ON by default. This affects only Google Earth.</small></span><input id="google-earth-trail" type="checkbox" checked></label><label class="switch-row"><span>Camera following<small>OFF by default. Google Earth may reposition the view on each refresh.</small></span><input id="google-earth-follow" type="checkbox"></label><button id="google-earth-zero-trail" class="warning full" type="button">ZERO GOOGLE EARTH TRAIL</button><p class="note">ZERO clears only the trail displayed in Google Earth. Recorded GPS data, route exports and mileage are unchanged.</p></fieldset>
+    <fieldset><legend>Revocable sharing access</legend><div class="google-earth-create"><label>Viewer name<input id="google-earth-share-label" maxlength="80" placeholder="e.g. Service truck laptop"></label><button id="google-earth-create" class="primary" type="button">CREATE &amp; DOWNLOAD</button></div><p id="google-earth-status" class="note">Create a separate read-only Network Link for each viewer.</p><div id="google-earth-shares" class="google-earth-shares"><p class="empty">No active Google Earth links.</p></div></fieldset>
+    <p class="note">Open the downloaded <b>TGR-WRT-Live.kml</b> once in Google Earth Pro. It refreshes approximately every 2 seconds. Anyone with a link can view the live location until that link is revoked; it cannot access SOS, STOP CAR or other controls.</p>
+  </form></dialog>
 
   <dialog id="settings-dialog" class="settings-dialog pc-settings"><form id="settings-form" method="dialog"><header><div><span class="eyebrow">CONFIGURATION</span><h2>Monitoring & sounds</h2></div><button class="icon-button" value="cancel">×</button></header>
     <fieldset><legend>Vehicle identity</legend><div class="form-grid identity-form"><label>Preset<select id="vehicle-preset"><option value="EE">EE — Red</option><option value="OS">OS — Cyan</option><option value="SP">SP — Purple</option><option value="TK">TK — Green</option><option value="OI">OI — Yellow</option><option value="KR">KR — Black</option><option value="CUSTOM">Custom — Grey</option></select></label><label>Initials<input id="vehicle-initials" maxlength="3" value="EE"></label></div><div id="vehicle-presets" class="identity-presets" aria-label="Vehicle colour presets"><button type="button" data-preset="EE" style="--preset:#e31937">EE</button><button type="button" data-preset="OS" style="--preset:#00a7d8">OS</button><button type="button" data-preset="SP" style="--preset:#7b3fc6">SP</button><button type="button" data-preset="TK" style="--preset:#168f49">TK</button><button type="button" data-preset="OI" style="--preset:#f1b900">OI</button><button type="button" data-preset="KR" style="--preset:#12151a">KR</button><button type="button" data-preset="CUSTOM" style="--preset:#68717c">Custom</button></div></fieldset>
