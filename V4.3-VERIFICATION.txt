@@ -1,0 +1,39 @@
+TGR-WRT Vehicle Status V4.3 - Verification Record
+==================================================
+
+Baseline
+--------
+TGR-WRT-Vehicle-Status-V4.2-Repaired-Complete.zip
+SHA-256: db815158fd663f96e997fcc2a7df371c7599859a1b540f97b8309af8279ca736
+
+Implemented scope
+-----------------
+- Authenticated, revocable, read-only KML Network Links
+- Target refresh interval: 2 seconds
+- Vehicle initials and selected colour
+- Last accepted/last-known position and UTC GPS timestamp
+- Current-session red GPS trail
+- Selected stage route with START and FINISH markers
+- SERVICE boundary
+- PC Google Earth create/download and revoke controls
+- Google Earth camera following, OFF by default
+- Google Earth trail display, ON by default
+- ZERO Google Earth trail without deleting GPS points or changing mileage
+
+Verification completed
+----------------------
+- 21/21 Python unit and aiohttp integration tests passed
+- Python compilation passed for app.py and tests/test_v4.py
+- JavaScript syntax passed for viewer.js, tracker.js and launcher.js
+- KML XML generation parsed successfully
+- Share authentication, hashed-secret storage, restart persistence and revocation tested
+- Invalid/unauthenticated KML access rejected
+- ZERO Trail isolation from GPS points and mileage tested through server messages
+- Existing V4.2 GPS, SOS/CREW OK, STOP CAR, stage, mileage, history and persistence regression tests passed
+- HTTP health and application-page smoke tests passed
+- HTML/JavaScript UI ID bindings checked; no unresolved static references
+- ZIP integrity and package SHA-256 manifest verified after creation
+
+Operational boundary
+--------------------
+No live GitHub repository or Render service was modified. Camera movement and exact refresh timing remain subject to Google Earth Pro and network behaviour. This remains a supplementary viewer, not a safety-critical channel.

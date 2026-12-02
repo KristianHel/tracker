@@ -1,4 +1,4 @@
-"""TGR-WRT Vehicle Status V4.2.
+"""TGR-WRT Vehicle Status V4.3.
 
 The V4 server deliberately retains the V3 aiohttp/WebSocket relay architecture.
 Live route data remains room-scoped in memory. Mileage ledgers, stage definitions,
@@ -10,12 +10,15 @@ communications.
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import html
 import hmac
 import io
 import json
 import math
 import os
 import re
+import secrets
 import sqlite3
 import time
 import uuid
@@ -25,6 +28,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 from xml.etree import ElementTree as ET
 
 from aiohttp import WSMsgType, web
@@ -44,6 +48,8 @@ HEARTBEAT_SECONDS = 10
 MAX_STAGE_UPLOAD = 8 * 1024 * 1024
 MAX_STAGE_POINTS = 20_000
 MAX_STAGES = 50
+MAX_GOOGLE_EARTH_SHARES = 50
+GOOGLE_EARTH_REFRESH_SECONDS = 2
 ID_PATTERN = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 
 
@@ -224,6 +230,13 @@ IDENTITY_COLORS = {
     "EE": "#e31937", "OS": "#00a7d8", "SP": "#7b3fc6",
     "TK": "#168f49", "OI": "#f1b900", "KR": "#12151a", "CUSTOM": "#68717c",
 }
+DEFAULT_GOOGLE_EARTH = {
+    "trail_visible": True,
+    "trail_start_session_id": None,
+    "trail_start_seq": 1,
+    "follow_enabled": False,
+    "updated_ms": 0,
+}
 
 
 class MileageStore:
@@ -310,6 +323,132 @@ class OperationalStore:
 OPERATIONAL_STORE = OperationalStore(MILEAGE_DB_PATH)
 
 
+class GoogleEarthStore:
+    """Revocable read-only KML shares and Google Earth display settings."""
+
+    def __init__(self, path: Path):
+        self.path = path
+        self.available = False
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with sqlite3.connect(path) as conn:
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS google_earth_shares ("
+                    "id TEXT PRIMARY KEY, room TEXT NOT NULL, label TEXT NOT NULL, "
+                    "token_hash TEXT NOT NULL, created_ms INTEGER NOT NULL, revoked_ms INTEGER)"
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS google_earth_shares_room "
+                    "ON google_earth_shares(room, revoked_ms)"
+                )
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS google_earth_settings ("
+                    "room TEXT PRIMARY KEY, payload TEXT NOT NULL, updated_ms INTEGER NOT NULL)"
+                )
+            self.available = True
+        except (OSError, sqlite3.Error):
+            pass
+
+    @staticmethod
+    def token_hash(token: str) -> str:
+        return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+    def create_share(self, room: str, label: str) -> tuple[dict[str, Any], str]:
+        if not self.available:
+            raise RuntimeError("Google Earth sharing storage is unavailable")
+        share_id = new_id("earth")
+        token = secrets.token_urlsafe(32)
+        created = now_ms()
+        with sqlite3.connect(self.path) as conn:
+            active = conn.execute(
+                "SELECT COUNT(*) FROM google_earth_shares WHERE room=? AND revoked_ms IS NULL", (room,)
+            ).fetchone()[0]
+            if active >= MAX_GOOGLE_EARTH_SHARES:
+                raise ValueError("Google Earth share limit reached")
+            conn.execute(
+                "INSERT INTO google_earth_shares(id,room,label,token_hash,created_ms,revoked_ms) "
+                "VALUES(?,?,?,?,?,NULL)",
+                (share_id, room, label, self.token_hash(token), created),
+            )
+        return {"id": share_id, "label": label, "created_ms": created}, token
+
+    def list_shares(self, room: str) -> list[dict[str, Any]]:
+        if not self.available:
+            return []
+        try:
+            with sqlite3.connect(self.path) as conn:
+                rows = conn.execute(
+                    "SELECT id,label,created_ms FROM google_earth_shares "
+                    "WHERE room=? AND revoked_ms IS NULL ORDER BY created_ms DESC", (room,)
+                ).fetchall()
+            return [{"id": row[0], "label": row[1], "created_ms": row[2]} for row in rows]
+        except sqlite3.Error:
+            return []
+
+    def revoke_share(self, room: str, share_id: str) -> bool:
+        if not self.available:
+            return False
+        try:
+            with sqlite3.connect(self.path) as conn:
+                cursor = conn.execute(
+                    "UPDATE google_earth_shares SET revoked_ms=? "
+                    "WHERE room=? AND id=? AND revoked_ms IS NULL", (now_ms(), room, share_id)
+                )
+            return cursor.rowcount == 1
+        except sqlite3.Error:
+            return False
+
+    def authenticate(self, room: str, token: str) -> bool:
+        if not self.available or not token:
+            return False
+        token_hash = self.token_hash(token)
+        try:
+            with sqlite3.connect(self.path) as conn:
+                rows = conn.execute(
+                    "SELECT token_hash FROM google_earth_shares "
+                    "WHERE room=? AND revoked_ms IS NULL", (room,)
+                ).fetchall()
+            return any(hmac.compare_digest(token_hash, row[0]) for row in rows)
+        except sqlite3.Error:
+            return False
+
+    def load_settings(self, room: str) -> dict[str, Any]:
+        settings = dict(DEFAULT_GOOGLE_EARTH)
+        if not self.available:
+            return settings
+        try:
+            with sqlite3.connect(self.path) as conn:
+                row = conn.execute("SELECT payload FROM google_earth_settings WHERE room=?", (room,)).fetchone()
+            if row:
+                raw = json.loads(row[0])
+                settings.update({
+                    "trail_visible": bool(raw.get("trail_visible", True)),
+                    "trail_start_session_id": safe_id(raw.get("trail_start_session_id")),
+                    "trail_start_seq": max(1, int(raw.get("trail_start_seq", 1))),
+                    "follow_enabled": bool(raw.get("follow_enabled", False)),
+                    "updated_ms": max(0, int(raw.get("updated_ms", 0))),
+                })
+        except (sqlite3.Error, json.JSONDecodeError, TypeError, ValueError):
+            pass
+        return settings
+
+    def save_settings(self, room: str, settings: dict[str, Any]) -> None:
+        if not self.available:
+            return
+        try:
+            with sqlite3.connect(self.path) as conn:
+                conn.execute(
+                    "INSERT INTO google_earth_settings(room,payload,updated_ms) VALUES(?,?,?) "
+                    "ON CONFLICT(room) DO UPDATE SET payload=excluded.payload,updated_ms=excluded.updated_ms",
+                    (room, json.dumps(settings, separators=(",", ":")), int(settings["updated_ms"])),
+                )
+        except sqlite3.Error:
+            return
+
+
+GOOGLE_EARTH_STORE = GoogleEarthStore(MILEAGE_DB_PATH)
+
+
 @dataclass
 class RoomState:
     name: str
@@ -340,6 +479,7 @@ class RoomState:
     ledger_restored: bool = False
     operational_updated_ms: int = 0
     stage_updated_ms: int = 0
+    google_earth: dict[str, Any] = field(default_factory=lambda: dict(DEFAULT_GOOGLE_EARTH))
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
     def __post_init__(self) -> None:
@@ -349,6 +489,7 @@ class RoomState:
         operational = OPERATIONAL_STORE.load(self.name)
         if operational:
             self.restore_operational(operational, allow_older=True)
+        self.google_earth = GOOGLE_EARTH_STORE.load_settings(self.name)
 
     def session_summaries(self) -> list[dict[str, Any]]:
         return [self.current.summary(True), *[s.summary(False) for s in reversed(self.history)]]
@@ -390,6 +531,10 @@ class RoomState:
     def persist_operational(self) -> None:
         self.operational_updated_ms = max(now_ms(), self.operational_updated_ms + 1)
         OPERATIONAL_STORE.save(self.name, self.operational_payload())
+
+    def persist_google_earth(self) -> None:
+        self.google_earth["updated_ms"] = max(now_ms(), int(self.google_earth.get("updated_ms", 0)) + 1)
+        GOOGLE_EARTH_STORE.save_settings(self.name, self.google_earth)
 
     def touch_stages(self) -> None:
         self.stage_updated_ms = max(now_ms(), self.stage_updated_ms + 1)
@@ -719,6 +864,7 @@ def room_state_payload(room: RoomState) -> dict[str, Any]:
         "stop_car": room.stop_car.wire() if room.stop_car else None,
         "operational_updated_ms": room.operational_updated_ms,
         "stage_updated_ms": room.stage_updated_ms,
+        "google_earth": room.google_earth,
         "mileage": room.mileage_payload(), "tracker_online": bool(room.trackers),
     }
 
@@ -977,6 +1123,18 @@ async def handle_viewer_message(ws: web.WebSocketResponse, room: RoomState, data
             if not initials or not initials.isalnum(): raise ValueError("invalid vehicle initials")
             room.identity = {"preset": preset, "initials": initials, "color": IDENTITY_COLORS[preset]}
             await broadcast(room.viewers, {"type": "identity_updated", "identity": room.identity}); return
+        elif kind == "google_earth_settings":
+            if "trail_visible" in data:
+                room.google_earth["trail_visible"] = bool(data.get("trail_visible"))
+            if "follow_enabled" in data:
+                room.google_earth["follow_enabled"] = bool(data.get("follow_enabled"))
+            room.persist_google_earth()
+            await broadcast(room.viewers, {"type": "google_earth_updated", "google_earth": room.google_earth}); return
+        elif kind == "google_earth_zero_trail":
+            room.google_earth["trail_start_session_id"] = room.current.id
+            room.google_earth["trail_start_seq"] = (room.current.latest.seq + 1) if room.current.latest else 1
+            room.persist_google_earth()
+            await broadcast(room.viewers, {"type": "google_earth_updated", "google_earth": room.google_earth}); return
         elif kind == "stages_import":
             selected = data.get("stages")
             if not isinstance(selected, list) or not selected: raise ValueError("select at least one stage")
@@ -1148,6 +1306,184 @@ async def stage_preview(request: web.Request) -> web.Response:
     return web.json_response({"filename": Path(field.filename).name, "candidates": candidates})
 
 
+def viewer_http_room(request: web.Request) -> RoomState:
+    room_name = safe_room(request.query.get("room"))
+    token = request.headers.get("X-Viewer-Token", "")
+    if room_name is None or not hmac.compare_digest(token, VIEWER_TOKEN):
+        raise web.HTTPUnauthorized(text="authentication failed")
+    return get_room(room_name)
+
+
+def request_origin(request: web.Request) -> str:
+    configured = os.getenv("PUBLIC_BASE_URL", "").strip().rstrip("/")
+    if configured:
+        if not re.fullmatch(r"https?://[^\s/]+(?::\d+)?(?:/[^\s]*)?", configured):
+            raise web.HTTPInternalServerError(text="PUBLIC_BASE_URL is invalid")
+        return configured
+    forwarded = request.headers.get("X-Forwarded-Proto", "").lower()
+    scheme = forwarded if forwarded in {"http", "https"} else request.scheme
+    return f"{scheme}://{request.host}"
+
+
+def kml_color(css_color: str, alpha: str = "ff") -> str:
+    match = re.fullmatch(r"#([0-9a-fA-F]{6})", css_color or "")
+    red, green, blue = (match.group(1)[0:2], match.group(1)[2:4], match.group(1)[4:6]) if match else ("e3", "19", "37")
+    return f"{alpha}{blue}{green}{red}".lower()
+
+
+def iso_timestamp(timestamp_ms: int) -> str:
+    return datetime.fromtimestamp(timestamp_ms / 1000, timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def service_polygon(service: dict[str, Any], points: int = 72) -> list[tuple[float, float]]:
+    if service.get("lat") is None or service.get("lon") is None:
+        return []
+    latitude, longitude = float(service["lat"]), float(service["lon"])
+    radius = float(service.get("diameter_m", 20.0)) / 2.0
+    lat_scale = 111_320.0
+    lon_scale = max(1.0, lat_scale * math.cos(math.radians(latitude)))
+    coords = []
+    for index in range(points + 1):
+        angle = 2 * math.pi * index / points
+        coords.append((longitude + math.cos(angle) * radius / lon_scale, latitude + math.sin(angle) * radius / lat_scale))
+    return coords
+
+
+def google_earth_kml(room: RoomState) -> str:
+    latest = room.current.latest
+    identity = room.identity or DEFAULT_IDENTITY
+    marker_color = kml_color(identity.get("color", "#e31937"))
+    initials = html.escape(identity.get("initials", "EE"))
+    fragments = [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        '<kml xmlns="http://www.opengis.net/kml/2.2"><Document>',
+        f'<name>TGR-WRT Live Vehicle {initials}</name>',
+        f'<Style id="vehicle"><IconStyle><color>{marker_color}</color><scale>1.25</scale><Icon><href>http://maps.google.com/mapfiles/kml/shapes/placemark_circle.png</href></Icon></IconStyle><LabelStyle><color>{marker_color}</color><scale>1.15</scale></LabelStyle></Style>',
+        '<Style id="trail"><LineStyle><color>ff0000ff</color><width>4</width></LineStyle></Style>',
+        '<Style id="stage"><LineStyle><color>ffff7600</color><width>5</width></LineStyle></Style>',
+        '<Style id="start"><IconStyle><color>ff42b749</color><scale>1.1</scale><Icon><href>http://maps.google.com/mapfiles/kml/paddle/grn-circle.png</href></Icon></IconStyle></Style>',
+        '<Style id="finish"><IconStyle><color>ffffffff</color><scale>1.1</scale><Icon><href>http://maps.google.com/mapfiles/kml/paddle/wht-stars.png</href></Icon></IconStyle></Style>',
+        '<Style id="service"><LineStyle><color>ff4f9329</color><width>3</width></LineStyle><PolyStyle><color>554f9329</color></PolyStyle></Style>',
+    ]
+    if latest:
+        stamp = iso_timestamp(latest.gps_time_ms or latest.received_ms)
+        phone_state = "Phone online" if room.trackers else "Phone offline · last known position"
+        description = html.escape(
+            f"{phone_state}\nLast GPS: {stamp}\n"
+            f"Coordinates: {latest.lat:.6f}, {latest.lon:.6f}\n"
+            f"Accuracy: {latest.accuracy:.1f} m"
+        )
+        if room.google_earth.get("follow_enabled"):
+            heading = latest.heading if latest.heading is not None else 0.0
+            fragments.append(
+                f'<LookAt><longitude>{latest.lon:.8f}</longitude><latitude>{latest.lat:.8f}</latitude>'
+                f'<altitude>0</altitude><heading>{heading:.1f}</heading><tilt>45</tilt><range>600</range>'
+                '<altitudeMode>relativeToGround</altitudeMode></LookAt>'
+            )
+        fragments.append(
+            f'<Placemark><name>{initials}</name><description>{description}</description><styleUrl>#vehicle</styleUrl>'
+            f'<TimeStamp><when>{stamp}</when></TimeStamp><Point><altitudeMode>clampToGround</altitudeMode>'
+            f'<coordinates>{latest.lon:.8f},{latest.lat:.8f},0</coordinates></Point></Placemark>'
+        )
+    else:
+        fragments.append('<Placemark><name>Waiting for GPS</name><description>No accepted GPS position is available yet.</description></Placemark>')
+
+    if room.google_earth.get("trail_visible", True):
+        start_seq = 1
+        if room.google_earth.get("trail_start_session_id") == room.current.id:
+            start_seq = max(1, int(room.google_earth.get("trail_start_seq", 1)))
+        points = [point for point in room.current.points if point.seq >= start_seq]
+        if len(points) >= 2:
+            coordinates = " ".join(f"{point.lon:.8f},{point.lat:.8f},0" for point in points)
+            fragments.append(
+                '<Placemark><name>Google Earth GPS trail</name><styleUrl>#trail</styleUrl>'
+                f'<LineString><tessellate>1</tessellate><altitudeMode>clampToGround</altitudeMode><coordinates>{coordinates}</coordinates></LineString></Placemark>'
+            )
+
+    stage = room.stages.get(room.selected_stage_id or "")
+    if stage and len(stage.coords) >= 2:
+        stage_name = html.escape(stage.name)
+        stage_coords = " ".join(f"{lon:.8f},{lat:.8f},0" for lat, lon in stage.coords)
+        start, finish = stage.coords[0], stage.coords[-1]
+        fragments.extend([
+            f'<Placemark><name>{stage_name}</name><styleUrl>#stage</styleUrl><LineString><tessellate>1</tessellate><altitudeMode>clampToGround</altitudeMode><coordinates>{stage_coords}</coordinates></LineString></Placemark>',
+            f'<Placemark><name>{stage_name} START</name><styleUrl>#start</styleUrl><Point><coordinates>{start[1]:.8f},{start[0]:.8f},0</coordinates></Point></Placemark>',
+            f'<Placemark><name>{stage_name} FINISH</name><styleUrl>#finish</styleUrl><Point><coordinates>{finish[1]:.8f},{finish[0]:.8f},0</coordinates></Point></Placemark>',
+        ])
+
+    polygon = service_polygon(room.service)
+    if polygon:
+        coordinates = " ".join(f"{lon:.8f},{lat:.8f},0" for lon, lat in polygon)
+        fragments.append(
+            '<Placemark><name>SERVICE</name><styleUrl>#service</styleUrl><Polygon><tessellate>1</tessellate>'
+            f'<altitudeMode>clampToGround</altitudeMode><outerBoundaryIs><LinearRing><coordinates>{coordinates}</coordinates>'
+            '</LinearRing></outerBoundaryIs></Polygon></Placemark>'
+        )
+    fragments.append('</Document></kml>')
+    return "".join(fragments)
+
+
+async def google_earth_shares(request: web.Request) -> web.Response:
+    room = viewer_http_room(request)
+    if request.method == "GET":
+        return web.json_response({"shares": GOOGLE_EARTH_STORE.list_shares(room.name)})
+    try:
+        data = await request.json()
+    except (json.JSONDecodeError, TypeError):
+        data = {}
+    label = str(data.get("label") or "Google Earth viewer").strip()[:80]
+    if not label:
+        raise web.HTTPBadRequest(text="share label is required")
+    try:
+        share, token = GOOGLE_EARTH_STORE.create_share(room.name, label)
+    except ValueError as exc:
+        raise web.HTTPBadRequest(text=str(exc)) from exc
+    except RuntimeError as exc:
+        raise web.HTTPServiceUnavailable(text=str(exc)) from exc
+    share["download_url"] = f"/api/google-earth/network-link.kml?room={quote(room.name)}&key={quote(token)}"
+    return web.json_response({"share": share}, status=201)
+
+
+async def google_earth_revoke(request: web.Request) -> web.Response:
+    room = viewer_http_room(request)
+    share_id = safe_id(request.match_info.get("share_id"))
+    if share_id is None or not GOOGLE_EARTH_STORE.revoke_share(room.name, share_id):
+        raise web.HTTPNotFound(text="active share not found")
+    return web.json_response({"revoked": True, "id": share_id})
+
+
+def google_earth_shared_room(request: web.Request) -> tuple[RoomState, str]:
+    room_name = safe_room(request.query.get("room"))
+    token = request.query.get("key", "")
+    if room_name is None or not GOOGLE_EARTH_STORE.authenticate(room_name, token):
+        raise web.HTTPUnauthorized(text="Google Earth sharing link is invalid or revoked")
+    return get_room(room_name), token
+
+
+async def google_earth_network_link(request: web.Request) -> web.Response:
+    room, token = google_earth_shared_room(request)
+    href = html.escape(
+        f"{request_origin(request)}/api/google-earth/live.kml?room={quote(room.name)}&key={quote(token)}",
+        quote=True,
+    )
+    name = html.escape(f"TGR-WRT Live {room.identity.get('initials', 'EE')}")
+    content = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<kml xmlns="http://www.opengis.net/kml/2.2"><Document>'
+        f'<name>{name}</name><NetworkLink><name>{name}</name><open>1</open><flyToView>1</flyToView><Link>'
+        f'<href>{href}</href><refreshMode>onInterval</refreshMode><refreshInterval>{GOOGLE_EARTH_REFRESH_SECONDS}</refreshInterval>'
+        '</Link></NetworkLink></Document></kml>'
+    )
+    response = web.Response(text=content, content_type="application/vnd.google-earth.kml+xml")
+    response.headers["Content-Disposition"] = 'attachment; filename="TGR-WRT-Live.kml"'
+    return response
+
+
+async def google_earth_live(request: web.Request) -> web.Response:
+    room, _ = google_earth_shared_room(request)
+    return web.Response(text=google_earth_kml(room), content_type="application/vnd.google-earth.kml+xml")
+
+
 async def websocket_handler(request: web.Request) -> web.WebSocketResponse:
     ws = web.WebSocketResponse(heartbeat=15, autoping=True, max_msg_size=8 * 1024 * 1024)
     await ws.prepare(request)
@@ -1200,12 +1536,15 @@ async def security_headers(request: web.Request, handler: Any) -> web.StreamResp
         "img-src 'self' data: https://api.maptiler.com; connect-src 'self' ws: wss: https://api.maptiler.com https://unpkg.com; "
         "font-src 'self'; media-src 'self' blob:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
     )
-    if request.path.endswith((".html", ".js", ".css", ".svg")) or request.path == "/": response.headers["Cache-Control"] = "no-store, max-age=0"
+    if request.path.endswith((".html", ".js", ".css", ".svg", ".kml")) or request.path == "/" or request.path.startswith("/api/google-earth/"):
+        response.headers["Cache-Control"] = "no-store, max-age=0"
+    if request.path.startswith("/api/google-earth/"):
+        response.headers["Referrer-Policy"] = "no-referrer"
     return response
 
 
 async def health(_: web.Request) -> web.Response:
-    return web.json_response({"ok": True, "version": "4.2", "rooms": len(ROOMS), "mileage_store": MILEAGE_STORE.available, "operational_store": OPERATIONAL_STORE.available, "time_ms": now_ms()})
+    return web.json_response({"ok": True, "version": "4.3", "rooms": len(ROOMS), "mileage_store": MILEAGE_STORE.available, "operational_store": OPERATIONAL_STORE.available, "google_earth_store": GOOGLE_EARTH_STORE.available, "time_ms": now_ms()})
 
 
 async def index(_: web.Request) -> web.FileResponse:
@@ -1216,6 +1555,11 @@ def create_app() -> web.Application:
     app = web.Application(middlewares=[security_headers], client_max_size=MAX_STAGE_UPLOAD + 1024)
     app.router.add_get("/healthz", health)
     app.router.add_post("/api/stages/preview", stage_preview)
+    app.router.add_get("/api/google-earth/shares", google_earth_shares)
+    app.router.add_post("/api/google-earth/shares", google_earth_shares)
+    app.router.add_delete("/api/google-earth/shares/{share_id}", google_earth_revoke)
+    app.router.add_get("/api/google-earth/network-link.kml", google_earth_network_link)
+    app.router.add_get("/api/google-earth/live.kml", google_earth_live)
     app.router.add_get("/ws", websocket_handler)
     app.router.add_get("/", index)
     app.router.add_static("/", PUBLIC_DIR, show_index=False)

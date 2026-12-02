@@ -1,6 +1,6 @@
-# TGR-WRT Vehicle Status V4.2
+# TGR-WRT Vehicle Status V4.3
 
-Complete replacement package verified against the working V4.1 baseline and retaining its aiohttp/WebSocket architecture. It includes the agreed V4.2 corrections plus the targeted repair described below.
+Complete GitHub replacement package built from the latest working V4.2 repaired baseline. V4.3 adds only the agreed Google Earth Pro read-only live view; the existing aiohttp/WebSocket tracker, phone, MapTiler, alerts, stages, mileage and Render architecture are retained.
 
 > **Safety:** This browser application is a supplementary monitoring aid. It does not replace official rally safety, radio, emergency, or event-control procedures. Delivery cannot be guaranteed when a browser is suspended, a phone is locked, or network service is unavailable.
 
@@ -48,6 +48,17 @@ Complete replacement package verified against the working V4.1 baseline and reta
 - Restores only the stage snapshot after an ephemeral Render restart; this recovery cannot replace alerts, incident markers or STOP CAR state.
 - Persists every stage import, reimport, rename, select, visibility, proximity or explicit removal operation with a distinct stage revision.
 
+## V4.3 Google Earth Pro integration
+
+- Adds authenticated, revocable, read-only KML Network Links with a target refresh interval of approximately two seconds.
+- Displays the selected vehicle initials and colour, latest accepted/last-known GPS position and UTC GPS timestamp.
+- Displays the current-session GPS trail in red, the selected stage route in blue, START/FINISH markers and the SERVICE boundary.
+- Adds a **GOOGLE EARTH** dialog to the existing PC header. It creates and downloads a separate `TGR-WRT-Live.kml` link for each authorized viewer and lists active links for individual revocation.
+- Stores only a SHA-256 digest of each share secret. A downloaded link is read-only and cannot access SOS, CREW OK, STOP CAR, settings, mileage or tracker controls.
+- Adds Google Earth trail Show/Hide, ON by default. **ZERO GOOGLE EARTH TRAIL** starts a new displayed trail without deleting recorded GPS points or changing mileage, history or exports.
+- Adds optional Google Earth camera following, OFF by default. When enabled, the refreshed feed includes a vehicle `LookAt`; Google Earth Pro controls the actual camera transition.
+- Stores Google Earth share records and display settings in the existing SQLite file. Mount the same persistent Render disk already recommended for V4.2 to keep shares and settings across service restarts.
+
 ## Repository layout
 
 ```text
@@ -87,7 +98,7 @@ Open `http://localhost:10000`. The default development tokens are `change-me-tra
 ## Upload to the existing GitHub repository
 
 1. Back up the current repository with **Code → Download ZIP**.
-2. Extract this V4.2 package locally.
+2. Extract this V4.3 package locally.
 3. In the existing repository, replace the root files with the root files from this package.
 4. Replace the contents of the existing `public/` folder with this package's `public/` files. Keep the folder itself.
 5. Add `README.md`, `.gitignore`, and `tests/`.
@@ -96,12 +107,13 @@ Open `http://localhost:10000`. The default development tokens are `change-me-tra
 
 The supplied `render.yaml` intentionally retains the existing service identity and environment-variable model. If your existing service already deploys from this repository, do not apply the Blueprint again.
 
-## Mileage and operational-state persistence
+## Mileage, operational-state and Google Earth persistence
 
-V4.2 uses two layers:
+V4.3 retains the two V4.2 recovery layers and adds a separate server-side Google Earth store:
 
 1. The team browser stores room-specific mileage and operational-state backups. Stage definitions use a separate IndexedDB backup (with localStorage fallback) and a separate revision so they can be restored safely after a server restart.
 2. The server stores mileage plus stages, notifications, incident markers and STOP CAR state in SQLite at `MILEAGE_DB_PATH` (default `data/mileage.sqlite3`).
+3. The same SQLite file stores hashed Google Earth share secrets, revocation state and Google Earth trail/follow settings. Share secrets are never written to browser backups or returned by the active-share list.
 
 For server-side persistence across Render restarts, mount a Render persistent disk and set:
 
@@ -110,6 +122,28 @@ MILEAGE_DB_PATH=/var/data/mileage.sqlite3
 ```
 
 Without a mounted disk, the same team browser can still restore mileage, stages and incident history when it reconnects. Do not clear that browser's site data during an event week. An explicit stage removal updates the browser backup so that stage stays removed. For resilience independent of one browser, use the mounted-disk option and export mileage CSV periodically.
+
+### Optional public base URL
+
+Normally the server builds the live-feed address from the incoming HTTPS request. If a proxy or custom domain produces an incorrect address inside the downloaded KML, set one additional Render environment variable:
+
+```text
+PUBLIC_BASE_URL=https://your-existing-render-host.example
+```
+
+Do not change `TRACKER_TOKEN` or `VIEWER_TOKEN`. `PUBLIC_BASE_URL` contains no secret.
+
+## Google Earth Pro use and sharing
+
+1. On the authenticated team PC, click **GOOGLE EARTH**.
+2. Leave **Show GPS trail** ON unless the red trail should be hidden. Leave **Camera following** OFF unless automatic recentering is wanted.
+3. Enter a viewer name, such as `Service truck laptop`, and click **CREATE & DOWNLOAD**.
+4. Open the downloaded `TGR-WRT-Live.kml` once in Google Earth Pro. Keep it in **Places** if Google Earth asks whether it should be saved.
+5. The Network Link requests the live read-only feed approximately every two seconds. Actual timing and camera movement are controlled by Google Earth Pro and network conditions.
+6. Create a separate link for every person or PC. To remove access, return to the dialog and click **Revoke** beside that viewer. A revoked link receives `401 Unauthorized` on its next refresh.
+7. Treat each downloaded KML as a location-sharing secret. Do not publish it or commit it to GitHub.
+
+**ZERO GOOGLE EARTH TRAIL** affects only the red line generated for Google Earth from that point onward. It does not delete the current session's GPS points, mileage, route export, MapTiler trail or historical data.
 
 ## Post-deployment verification
 
@@ -128,6 +162,10 @@ Without a mounted disk, the same team browser can still restore mileage, stages 
 13. **V4.2 phone/map controls:** Long-press SOS and CREW OK to confirm no text selection/copy menu appears, then confirm mouse-wheel zoom changes at half the previous sensitivity.
 14. **V4.2 repaired controls:** Confirm the lower-right panel shows all four mileage counters, ZERO, NEW SESSION and MILEAGE REPORT; confirm there is no sidebar notification-history list.
 15. **Stage recovery:** Refresh the PC, disconnect/reconnect it, and restart the Render service. Confirm imported stages remain on the map and in STAGES each time. Then explicitly remove a stage and confirm it does not return after another refresh/restart.
+16. **Google Earth authentication:** Create a named link, open the downloaded KML in Google Earth Pro, and verify that an invalid or revoked link cannot retrieve the feed.
+17. **Google Earth layers:** Verify the vehicle initials/colour, GPS timestamp, last-known position, red trail, selected blue stage, START/FINISH and SERVICE boundary.
+18. **Google Earth controls:** Confirm trail Show/Hide, camera follow OFF by default, and ZERO Trail. After ZERO, confirm MapTiler history, route exports and every mileage counter are unchanged.
+19. **Google Earth restart:** With a mounted Render disk, restart the existing service and confirm active links, revocations and display settings persist.
 
 ## Operational notes
 
@@ -135,3 +173,4 @@ Without a mounted disk, the same team browser can still restore mileage, stages 
 - Daily mileage is allocated using UTC in this package. If the rally requires a different midnight boundary, set the operating process accordingly before the event.
 - Route and event history remain bounded by the existing `HISTORY_LIMIT`, `SESSION_HISTORY_LIMIT`, and `EVENT_LIMIT` settings.
 - The MapTiler URL and key are preserved from the supplied working baseline.
+- Google Earth Pro is a supplementary viewer. Its refresh interval, camera behaviour and availability are not safety-critical guarantees and do not replace the monitoring dashboard or official rally communications.
