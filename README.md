@@ -1,6 +1,6 @@
-# TGR-WRT Vehicle Status V4.3.1
+# TGR-WRT Vehicle Status V4.3.2
 
-Complete GitHub replacement package built from the verified V4.3 package. V4.3.1 applies only the targeted Google Earth vehicle-marker and free-camera correction; the existing aiohttp/WebSocket tracker, phone, MapTiler, alerts, stages, mileage and Render architecture are retained.
+Complete GitHub replacement package built from the verified V4.3.1 package. V4.3.2 applies only the agreed Google Earth marker-size and heading-based chase-camera changes; the existing aiohttp/WebSocket tracker, phone, MapTiler, alerts, stages, mileage and Render architecture are retained.
 
 > **Safety:** This browser application is a supplementary monitoring aid. It does not replace official rally safety, radio, emergency, or event-control procedures. Delivery cannot be guaranteed when a browser is suspended, a phone is locked, or network service is unavailable.
 
@@ -68,6 +68,16 @@ Complete GitHub replacement package built from the verified V4.3 package. V4.3.1
 - Uses a refreshed `NetworkLinkControl` LookAt only while Camera Follow is ON. Turning it OFF removes camera instructions from subsequent live responses while the vehicle marker and trail continue to refresh.
 - Does not change GPS acceptance, the Google Earth trail, MapTiler, mileage, sessions, stages, alerts, STOP CAR, persistence, sharing or revocation.
 
+## V4.3.2 targeted Google Earth chase-camera update
+
+- Enlarges the coloured vehicle-initials marker from KML scale `0.75` to `2.75`, approximately 3.7 times the previous displayed diameter. The icon remains a constant screen-size marker and does not alter GPS coordinates or accuracy.
+- Separates live map content from a dedicated chase-camera Network Link. The live marker, trail, stage and SERVICE layers always keep Fly to View disabled, so they cannot fit the complete KML content or take control of the camera.
+- When **Camera following** is ON, the dedicated camera feed places the camera approximately 300 m behind the latest accepted vehicle position and looks along the smoothed vehicle heading with a 75-degree terrain tilt. Its approximately 482 m relative altitude is calculated to target useful visibility roughly 1,500 m ahead, subject to Google Earth Pro terrain and viewport behavior.
+- Smooths accepted heading changes with a two-second exponential time constant, which gives approximately 4–6 seconds of settling without delaying the two-second vehicle-position refresh.
+- Ignores new headings below 5 km/h and holds the last reliable heading. If GPS updates stop, the camera retains the last accepted position and heading; it resumes smoothly when accepted GPS data returns.
+- When **Camera following** is OFF, the camera feed contains no `Camera` instruction. Manual pan, rotate, tilt and zoom therefore remain free while the marker and trail continue to refresh approximately every two seconds.
+- Does not change the phone, monitoring, sounds, SOS/CREW OK, STOP CAR, stages, mileage, layouts, authentication, sharing or persistence.
+
 ## Repository layout
 
 ```text
@@ -107,7 +117,7 @@ Open `http://localhost:10000`. The default development tokens are `change-me-tra
 ## Upload to the existing GitHub repository
 
 1. Back up the current repository with **Code → Download ZIP**.
-2. Extract this V4.3.1 package locally.
+2. Extract this V4.3.2 package locally.
 3. In the existing repository, replace the root files with the root files from this package.
 4. Replace the contents of the existing `public/` folder with this package's `public/` files. Keep the folder itself.
 5. Add `README.md`, `.gitignore`, and `tests/`.
@@ -118,7 +128,7 @@ The supplied `render.yaml` intentionally retains the existing service identity a
 
 ## Mileage, operational-state and Google Earth persistence
 
-V4.3.1 retains the two V4.2 recovery layers and the V4.3 server-side Google Earth store:
+V4.3.2 retains the two V4.2 recovery layers and the V4.3 server-side Google Earth store:
 
 1. The team browser stores room-specific mileage and operational-state backups. Stage definitions use a separate IndexedDB backup (with localStorage fallback) and a separate revision so they can be restored safely after a server restart.
 2. The server stores mileage plus stages, notifications, incident markers and STOP CAR state in SQLite at `MILEAGE_DB_PATH` (default `data/mileage.sqlite3`).
@@ -145,7 +155,7 @@ Do not change `TRACKER_TOKEN` or `VIEWER_TOKEN`. `PUBLIC_BASE_URL` contains no s
 ## Google Earth Pro use and sharing
 
 1. On the authenticated team PC, click **GOOGLE EARTH**.
-2. Leave **Show GPS trail** ON unless the red trail should be hidden. Leave **Camera following** OFF unless automatic recentering is wanted.
+2. Leave **Show GPS trail** ON unless the red trail should be hidden. Leave **Camera following** OFF for a completely free camera; turn it ON for the heading-based chase view.
 3. Enter a viewer name, such as `Service truck laptop`, and click **CREATE & DOWNLOAD**.
 4. Open the downloaded `TGR-WRT-Live.kml` once in Google Earth Pro. Keep it in **Places** if Google Earth asks whether it should be saved.
 5. The Network Link requests the live read-only feed approximately every two seconds. Actual timing and camera movement are controlled by Google Earth Pro and network conditions.
@@ -175,6 +185,7 @@ Do not change `TRACKER_TOKEN` or `VIEWER_TOKEN`. `PUBLIC_BASE_URL` contains no s
 17. **Google Earth layers:** Verify the vehicle initials/colour, GPS timestamp, last-known position, red trail, selected blue stage, START/FINISH and SERVICE boundary.
 18. **Google Earth controls:** Confirm trail Show/Hide, camera follow OFF by default, and ZERO Trail. After ZERO, confirm MapTiler history, route exports and every mileage counter are unchanged.
 19. **Google Earth restart:** With a mounted Render disk, restart the existing service and confirm active links, revocations and display settings persist.
+20. **V4.3.2 marker and chase camera:** Confirm the initials marker is approximately 3–4 times the V4.3.1 displayed diameter. With Camera following OFF, pan/rotate/tilt for at least ten seconds and confirm the camera does not move while GPS refreshes. Turn following ON and safely verify the vehicle is viewed from approximately 300 m behind with terrain and road ahead visible; confirm quick direction changes rotate over several refreshes, movement below 5 km/h holds the last heading, and a simulated GPS loss freezes the last view until recovery.
 
 ## Operational notes
 

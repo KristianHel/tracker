@@ -1,4 +1,4 @@
-"""TGR-WRT Vehicle Status V4.3.1.
+"""TGR-WRT Vehicle Status V4.3.2.
 
 The V4 server deliberately retains the V3 aiohttp/WebSocket relay architecture.
 Live route data remains room-scoped in memory. Mileage ledgers, stage definitions,
@@ -52,6 +52,17 @@ MAX_STAGE_POINTS = 20_000
 MAX_STAGES = 50
 MAX_GOOGLE_EARTH_SHARES = 50
 GOOGLE_EARTH_REFRESH_SECONDS = 2
+GOOGLE_EARTH_MARKER_SCALE = 2.75
+GOOGLE_EARTH_CAMERA_MIN_SPEED_MPS = 5.0 / 3.6
+GOOGLE_EARTH_CAMERA_HEADING_TAU_SECONDS = 2.0
+GOOGLE_EARTH_CAMERA_BEHIND_M = 300.0
+GOOGLE_EARTH_CAMERA_FORWARD_M = 1_500.0
+GOOGLE_EARTH_CAMERA_TILT_DEGREES = 75.0
+GOOGLE_EARTH_CAMERA_ALTITUDE_M = round(
+    (GOOGLE_EARTH_CAMERA_BEHIND_M + GOOGLE_EARTH_CAMERA_FORWARD_M)
+    / math.tan(math.radians(GOOGLE_EARTH_CAMERA_TILT_DEGREES)),
+    1,
+)
 ID_PATTERN = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 
 
@@ -482,6 +493,10 @@ class RoomState:
     operational_updated_ms: int = 0
     stage_updated_ms: int = 0
     google_earth: dict[str, Any] = field(default_factory=lambda: dict(DEFAULT_GOOGLE_EARTH))
+    google_earth_camera_heading: float | None = None
+    google_earth_camera_session_id: str | None = None
+    google_earth_camera_last_seq: int = 0
+    google_earth_camera_last_point_ms: int | None = None
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
     def __post_init__(self) -> None:
@@ -1420,6 +1435,91 @@ def vehicle_icon_png(initials: str, css_color: str, size: int = 64) -> bytes:
     return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack("!IIBBBBB", size, size, 8, 6, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(raw, 9)) + chunk(b"IEND", b"")
 
 
+def point_at_distance(latitude: float, longitude: float, distance_m: float, bearing_degrees: float) -> tuple[float, float]:
+    """Return a WGS84-like destination point for the short chase-camera offset."""
+    angular_distance = distance_m / 6_371_000.0
+    bearing = math.radians(bearing_degrees)
+    latitude_radians = math.radians(latitude)
+    longitude_radians = math.radians(longitude)
+    destination_latitude = math.asin(
+        math.sin(latitude_radians) * math.cos(angular_distance)
+        + math.cos(latitude_radians) * math.sin(angular_distance) * math.cos(bearing)
+    )
+    destination_longitude = longitude_radians + math.atan2(
+        math.sin(bearing) * math.sin(angular_distance) * math.cos(latitude_radians),
+        math.cos(angular_distance) - math.sin(latitude_radians) * math.sin(destination_latitude),
+    )
+    normalized_longitude = (math.degrees(destination_longitude) + 540.0) % 360.0 - 180.0
+    return math.degrees(destination_latitude), normalized_longitude
+
+
+def google_earth_smoothed_heading(room: RoomState) -> float:
+    """Process each accepted GPS point once and return a 4-6 second settling heading.
+
+    Headings below 5 km/h are deliberately ignored. The last reliable heading is
+    retained through low-speed movement and GPS loss. Elapsed time is capped at one
+    refresh interval so recovery after a long outage cannot snap the camera around.
+    """
+    if room.google_earth_camera_session_id != room.current.id:
+        room.google_earth_camera_session_id = room.current.id
+        room.google_earth_camera_last_seq = 0
+        room.google_earth_camera_last_point_ms = None
+
+    for point in room.current.points:
+        if point.seq <= room.google_earth_camera_last_seq:
+            continue
+        elapsed_seconds = 0.0
+        if room.google_earth_camera_last_point_ms is not None:
+            elapsed_seconds = max(0.0, (point.received_ms - room.google_earth_camera_last_point_ms) / 1000.0)
+            elapsed_seconds = min(float(GOOGLE_EARTH_REFRESH_SECONDS), elapsed_seconds)
+        room.google_earth_camera_last_point_ms = point.received_ms
+        room.google_earth_camera_last_seq = point.seq
+
+        reliable = (
+            point.heading is not None
+            and math.isfinite(point.heading)
+            and point.speed_mps is not None
+            and point.speed_mps >= GOOGLE_EARTH_CAMERA_MIN_SPEED_MPS
+        )
+        if not reliable:
+            continue
+        target = point.heading % 360.0
+        if room.google_earth_camera_heading is None:
+            room.google_earth_camera_heading = target
+            continue
+        alpha = 1.0 - math.exp(-elapsed_seconds / GOOGLE_EARTH_CAMERA_HEADING_TAU_SECONDS)
+        delta = (target - room.google_earth_camera_heading + 180.0) % 360.0 - 180.0
+        room.google_earth_camera_heading = (room.google_earth_camera_heading + delta * alpha) % 360.0
+
+    if room.google_earth_camera_heading is not None:
+        return room.google_earth_camera_heading
+    latest = room.current.latest
+    return (latest.heading % 360.0) if latest and latest.heading is not None else 0.0
+
+
+def google_earth_camera_kml(room: RoomState) -> str:
+    """Return an isolated chase-camera feed, or an empty document when Follow is OFF."""
+    fragments = [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        '<kml xmlns="http://www.opengis.net/kml/2.2">',
+    ]
+    latest = room.current.latest
+    if latest and room.google_earth.get("follow_enabled"):
+        heading = google_earth_smoothed_heading(room)
+        camera_latitude, camera_longitude = point_at_distance(
+            latest.lat, latest.lon, GOOGLE_EARTH_CAMERA_BEHIND_M, heading + 180.0
+        )
+        fragments.append(
+            '<NetworkLinkControl><minRefreshPeriod>1</minRefreshPeriod><Camera>'
+            f'<longitude>{camera_longitude:.8f}</longitude><latitude>{camera_latitude:.8f}</latitude>'
+            f'<altitude>{GOOGLE_EARTH_CAMERA_ALTITUDE_M:.1f}</altitude><heading>{heading:.1f}</heading>'
+            f'<tilt>{GOOGLE_EARTH_CAMERA_TILT_DEGREES:.1f}</tilt><roll>0</roll>'
+            '<altitudeMode>relativeToGround</altitudeMode></Camera></NetworkLinkControl>'
+        )
+    fragments.append('<Document><name>TGR-WRT Chase Camera</name></Document></kml>')
+    return "".join(fragments)
+
+
 def google_earth_kml(room: RoomState, icon_href: str | None = None) -> str:
     latest = room.current.latest
     identity = room.identity or DEFAULT_IDENTITY
@@ -1429,18 +1529,10 @@ def google_earth_kml(room: RoomState, icon_href: str | None = None) -> str:
         '<?xml version="1.0" encoding="UTF-8"?>',
         '<kml xmlns="http://www.opengis.net/kml/2.2">',
     ]
-    if latest and room.google_earth.get("follow_enabled"):
-        heading = latest.heading if latest.heading is not None else 0.0
-        fragments.append(
-            '<NetworkLinkControl><minRefreshPeriod>1</minRefreshPeriod>'
-            f'<LookAt><longitude>{latest.lon:.8f}</longitude><latitude>{latest.lat:.8f}</latitude>'
-            f'<altitude>0</altitude><heading>{heading:.1f}</heading><tilt>45</tilt><range>600</range>'
-            '<altitudeMode>relativeToGround</altitudeMode></LookAt></NetworkLinkControl>'
-        )
     fragments.extend([
         '<Document><visibility>1</visibility>',
         f'<name>TGR-WRT Live Vehicle {initials}</name>',
-        f'<Style id="vehicle"><IconStyle><scale>0.75</scale><Icon><href>{icon_href}</href></Icon><hotSpot x="0.5" y="0.5" xunits="fraction" yunits="fraction"/></IconStyle><LabelStyle><scale>0</scale></LabelStyle></Style>',
+        f'<Style id="vehicle"><IconStyle><scale>{GOOGLE_EARTH_MARKER_SCALE:.2f}</scale><Icon><href>{icon_href}</href></Icon><hotSpot x="0.5" y="0.5" xunits="fraction" yunits="fraction"/></IconStyle><LabelStyle><scale>0</scale></LabelStyle></Style>',
         '<Style id="trail"><LineStyle><color>ff0000ff</color><width>4</width></LineStyle></Style>',
         '<Style id="stage"><LineStyle><color>ffff7600</color><width>5</width></LineStyle></Style>',
         '<Style id="start"><IconStyle><color>ff42b749</color><scale>1.1</scale><Icon><href>http://maps.google.com/mapfiles/kml/paddle/grn-circle.png</href></Icon></IconStyle></Style>',
@@ -1539,17 +1631,26 @@ def google_earth_shared_room(request: web.Request) -> tuple[RoomState, str]:
 
 async def google_earth_network_link(request: web.Request) -> web.Response:
     room, token = google_earth_shared_room(request)
-    href = html.escape(
+    live_href = html.escape(
         f"{request_origin(request)}/api/google-earth/live.kml?room={quote(room.name)}&key={quote(token)}",
+        quote=True,
+    )
+    camera_href = html.escape(
+        f"{request_origin(request)}/api/google-earth/camera.kml?room={quote(room.name)}&key={quote(token)}",
         quote=True,
     )
     name = html.escape(f"TGR-WRT Live {room.identity.get('initials', 'EE')}")
     content = (
         '<?xml version="1.0" encoding="UTF-8"?>'
         '<kml xmlns="http://www.opengis.net/kml/2.2"><Document>'
-        f'<name>{name}</name><NetworkLink><name>{name}</name><visibility>1</visibility><open>1</open>'
+        f'<name>{name}</name><NetworkLink id="tgr-wrt-live-content"><name>{name}</name><visibility>1</visibility><open>1</open>'
         '<refreshVisibility>0</refreshVisibility><flyToView>0</flyToView><Link>'
-        f'<href>{href}</href><refreshMode>onInterval</refreshMode><refreshInterval>{GOOGLE_EARTH_REFRESH_SECONDS}</refreshInterval>'
+        f'<href>{live_href}</href><refreshMode>onInterval</refreshMode><refreshInterval>{GOOGLE_EARTH_REFRESH_SECONDS}</refreshInterval>'
+        '<viewRefreshMode>never</viewRefreshMode>'
+        '</Link></NetworkLink>'
+        '<NetworkLink id="tgr-wrt-chase-camera"><name>TGR-WRT Chase Camera</name><visibility>1</visibility><open>0</open>'
+        '<refreshVisibility>0</refreshVisibility><flyToView>1</flyToView><Link>'
+        f'<href>{camera_href}</href><refreshMode>onInterval</refreshMode><refreshInterval>{GOOGLE_EARTH_REFRESH_SECONDS}</refreshInterval>'
         '<viewRefreshMode>never</viewRefreshMode>'
         '</Link></NetworkLink></Document></kml>'
     )
@@ -1565,6 +1666,11 @@ async def google_earth_live(request: web.Request) -> web.Response:
         f"room={quote(room.name)}&key={quote(token)}"
     )
     return web.Response(text=google_earth_kml(room, icon_href), content_type="application/vnd.google-earth.kml+xml")
+
+
+async def google_earth_camera(request: web.Request) -> web.Response:
+    room, _ = google_earth_shared_room(request)
+    return web.Response(text=google_earth_camera_kml(room), content_type="application/vnd.google-earth.kml+xml")
 
 
 async def google_earth_vehicle_icon(request: web.Request) -> web.Response:
@@ -1634,7 +1740,7 @@ async def security_headers(request: web.Request, handler: Any) -> web.StreamResp
 
 
 async def health(_: web.Request) -> web.Response:
-    return web.json_response({"ok": True, "version": "4.3.1", "rooms": len(ROOMS), "mileage_store": MILEAGE_STORE.available, "operational_store": OPERATIONAL_STORE.available, "google_earth_store": GOOGLE_EARTH_STORE.available, "time_ms": now_ms()})
+    return web.json_response({"ok": True, "version": "4.3.2", "rooms": len(ROOMS), "mileage_store": MILEAGE_STORE.available, "operational_store": OPERATIONAL_STORE.available, "google_earth_store": GOOGLE_EARTH_STORE.available, "time_ms": now_ms()})
 
 
 async def index(_: web.Request) -> web.FileResponse:
@@ -1650,6 +1756,7 @@ def create_app() -> web.Application:
     app.router.add_delete("/api/google-earth/shares/{share_id}", google_earth_revoke)
     app.router.add_get("/api/google-earth/network-link.kml", google_earth_network_link)
     app.router.add_get("/api/google-earth/live.kml", google_earth_live)
+    app.router.add_get("/api/google-earth/camera.kml", google_earth_camera)
     app.router.add_get("/api/google-earth/vehicle-icon.png", google_earth_vehicle_icon)
     app.router.add_get("/ws", websocket_handler)
     app.router.add_get("/", index)
