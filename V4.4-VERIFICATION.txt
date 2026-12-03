@@ -1,0 +1,51 @@
+TGR-WRT Vehicle Status V4.4 - Verification Record
+===================================================
+
+Baseline
+--------
+TGR-WRT-Vehicle-Status-V4.3.2-Complete.zip
+SHA-256: 4645891da61c06fdd7b2783991a31f52f9b4970b78ee0dd1a6c1ad20f4614a8b
+
+Implemented scope
+-----------------
+- Bottom-of-phone + RADIO and + BEACON GPS capture controls.
+- Strong multi-pulse marker-save vibration: 250/80/250/80/400 ms.
+- IndexedDB pending-marker queue with localStorage mirror, unique IDs,
+  confirmed delivery removal, automatic reconnect/online/interval retry and
+  a cached phone application shell for offline refresh recovery.
+- Server-side idempotent marker ingestion, automatic RADIO/BEACON numbering,
+  SQLite operational persistence and browser operational backup.
+- PC map markers with separate RADIO and BEACON colours.
+- PC marker Locate, Rename, Move and individual Delete controls.
+- Authenticated KMZ export containing the selected stage, START/FINISH and
+  all RADIO/BEACON points with embedded icons.
+- Google Earth live vehicle marker reduced to KML scale 0.62, targeting
+  approximately 35-40 screen pixels with constant screen-size behaviour.
+
+Verification performed
+----------------------
+- Python byte compilation: passed.
+- JavaScript syntax checks for all public/*.js files: passed.
+- HTML/JavaScript UI-ID integrity: tracker 34/34; viewer 92/92.
+- Full automated regression suite: 28/28 tests passed.
+- WebSocket tests passed for equipment delivery, duplicate prevention,
+  automatic naming, rename, reposition and delete.
+- KMZ endpoint authentication and archive-content tests passed.
+- KML XML parsing and embedded RADIO/BEACON icon references passed.
+- Existing GPS, SOS/CREW OK, STOP CAR, stage recovery, mileage, incident
+  history, Google Earth sharing/revocation, trail and chase-camera tests passed.
+- Local HTTP health smoke test returned version 4.4 and all three stores ready.
+
+Physical-device verification still required
+-------------------------------------------
+- Confirm vibration strength on the managed Samsung S24 (hardware and policy
+  can alter vibration intensity).
+- Confirm IndexedDB/service-worker retention under company browser policies.
+- Confirm offline capture/reconnect in a real weak-4G area.
+- Open a real exported KMZ in Google Earth and verify the final marker scale.
+
+Scope protection
+----------------
+No direct changes were made to GitHub or Render. SOS/CREW OK behaviour,
+STOP CAR, monitoring, sounds, GPS filtering, mileage, stage management,
+existing Google Earth sharing and chase-camera logic were retained.

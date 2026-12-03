@@ -1,0 +1,45 @@
+TGR-WRT Vehicle Status V4.3.2 - Verification Record
+====================================================
+
+Baseline
+--------
+TGR-WRT-Vehicle-Status-V4.3.1-Google-Earth-Marker-Fix-Complete.zip
+SHA-256: 1987f9ffdf5e8cced95c9ac7ae6c80d23547ea6dd7492ade216812e8241975da
+
+Strict scope
+------------
+Only the agreed Google Earth changes were made:
+- Increased the vehicle IconStyle scale from 0.75 to 2.75 (approximately 3.7 times the displayed diameter).
+- Kept the selected vehicle colour, initials, stable marker IDs and constant screen-size KML icon behavior.
+- Split the camera into a dedicated authenticated Network Link so live marker, trail, stage and SERVICE refreshes cannot fit the complete KML content or move the camera.
+- Added a heading-based chase Camera approximately 300 m behind the latest accepted vehicle position.
+- Used a 75-degree terrain tilt and an approximately 482 m relative altitude calculated for roughly 1,500 m forward visibility.
+- Smoothed reliable heading changes with a two-second exponential time constant, giving approximately 4-6 seconds of settling.
+- Ignored new headings below 5 km/h and retained the last reliable heading.
+- Retained the last accepted position and heading during GPS loss and resumed smoothly on recovery.
+- Returned no Camera instruction while Camera Following is OFF, preserving manual pan, zoom, tilt and rotation.
+- Retained the approximately two-second GPS refresh and existing Google Earth trail.
+
+Unchanged boundaries
+--------------------
+No phone, monitoring, sound, SOS/CREW OK, STOP CAR, stage, mileage, layout, MapTiler, authentication, sharing, revocation, persistence, Render or deployment architecture was changed. No live GitHub repository or Render service was modified.
+
+Verification completed
+----------------------
+- Verified the downloaded V4.3.1 baseline ZIP against its published SHA-256 before modification.
+- 23/23 Python unit and aiohttp integration tests passed.
+- Added chase-camera tests for the 300 m offset, terrain altitude/tilt, circular heading smoothing, the below-5-km/h heading hold, GPS-loss freeze and recovery behavior.
+- Updated authenticated Network Link integration coverage for separate live-content and chase-camera feeds.
+- Confirmed Camera Following OFF returns no Camera element and Camera Following ON returns the isolated Camera element.
+- Confirmed the live-content Network Link retains Fly to View OFF and the camera-only Network Link uses Fly to View ON.
+- Python compilation passed for app.py and tests/test_v4.py.
+- JavaScript syntax checks passed for viewer.js, tracker.js and launcher.js.
+- Generated live and camera KML passed XML parsing.
+- The generated camera was measured 300.0 m behind the sample vehicle position.
+- Static HTML references resolved.
+- Existing V4.2/V4.3/V4.3.1 GPS, SOS/CREW OK, STOP CAR, stage, mileage, history, persistence, sharing and revocation regression tests passed.
+- SHA-256 manifest and ZIP integrity were regenerated and verified after the update.
+
+Operational boundary
+--------------------
+Google Earth Pro controls final terrain rendering, field of view and camera transitions. The package is programmatically verified, but the final chase-camera feel must be checked on the target Windows computer with representative moving GPS data. Google Earth remains a supplementary viewer and is not a safety-critical monitoring channel.

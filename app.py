@@ -1,8 +1,8 @@
-"""TGR-WRT Vehicle Status V4.3.2.
+"""TGR-WRT Vehicle Status V4.4.
 
 The V4 server deliberately retains the V3 aiohttp/WebSocket relay architecture.
 Live route data remains room-scoped in memory. Mileage ledgers, stage definitions,
-notification history, incident markers and an outstanding STOP CAR command are
+notification history, incident/equipment markers and an outstanding STOP CAR command are
 backed up to SQLite and to the team browser so they can be restored after a service
 restart. This application supplements, and never replaces, official rally safety
 communications.
@@ -50,9 +50,12 @@ HEARTBEAT_SECONDS = 10
 MAX_STAGE_UPLOAD = 8 * 1024 * 1024
 MAX_STAGE_POINTS = 20_000
 MAX_STAGES = 50
+MAX_EQUIPMENT_MARKERS = 500
 MAX_GOOGLE_EARTH_SHARES = 50
 GOOGLE_EARTH_REFRESH_SECONDS = 2
-GOOGLE_EARTH_MARKER_SCALE = 2.75
+# The generated icon is 64 px. A 0.62 KML scale targets a compact 35-40 px
+# screen marker while retaining Google Earth's normal constant-screen sizing.
+GOOGLE_EARTH_MARKER_SCALE = 0.62
 GOOGLE_EARTH_CAMERA_MIN_SPEED_MPS = 5.0 / 3.6
 GOOGLE_EARTH_CAMERA_HEADING_TAU_SECONDS = 2.0
 GOOGLE_EARTH_CAMERA_BEHIND_M = 300.0
@@ -210,6 +213,22 @@ class StageRecord:
     start_distance_m: float = 50.0
     finish_enabled: bool = True
     finish_distance_m: float = 50.0
+
+    def wire(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class EquipmentMarker:
+    id: str
+    kind: str
+    name: str
+    lat: float
+    lon: float
+    accuracy: float
+    gps_time_ms: int
+    created_ms: int
+    updated_ms: int
 
     def wire(self) -> dict[str, Any]:
         return asdict(self)
@@ -492,6 +511,8 @@ class RoomState:
     ledger_restored: bool = False
     operational_updated_ms: int = 0
     stage_updated_ms: int = 0
+    equipment_markers: dict[str, EquipmentMarker] = field(default_factory=dict)
+    equipment_order: list[str] = field(default_factory=list)
     google_earth: dict[str, Any] = field(default_factory=lambda: dict(DEFAULT_GOOGLE_EARTH))
     google_earth_camera_heading: float | None = None
     google_earth_camera_session_id: str | None = None
@@ -539,6 +560,7 @@ class RoomState:
             "events": self.event_list(),
             "stages": self.stage_list(),
             "selected_stage_id": self.selected_stage_id,
+            "equipment_markers": self.equipment_marker_list(),
             "stop_car": self.stop_car.wire() if self.stop_car else None,
             "updated_ms": self.operational_updated_ms,
             "stage_updated_ms": self.stage_updated_ms,
@@ -647,6 +669,36 @@ class RoomState:
             except (TypeError, ValueError):
                 stop_car = None
 
+        equipment_markers: dict[str, EquipmentMarker] = {}
+        equipment_order: list[str] = []
+        raw_equipment = data.get("equipment_markers")
+        if raw_equipment is None:
+            equipment_markers = dict(self.equipment_markers)
+            equipment_order = list(self.equipment_order)
+        try:
+            for raw in (raw_equipment or [])[:MAX_EQUIPMENT_MARKERS]:
+                if not isinstance(raw, dict):
+                    continue
+                marker_id = safe_id(raw.get("id"))
+                marker_kind = str(raw.get("kind", "")).lower()
+                if marker_id is None or marker_kind not in {"radio", "beacon"}:
+                    continue
+                marker = EquipmentMarker(
+                    id=marker_id,
+                    kind=marker_kind,
+                    name=str(raw.get("name") or marker_kind.upper())[:80],
+                    lat=bounded_number(raw.get("lat"), -90, 90, "marker latitude"),
+                    lon=bounded_number(raw.get("lon"), -180, 180, "marker longitude"),
+                    accuracy=bounded_number(raw.get("accuracy", 0), 0, 100_000, "marker accuracy"),
+                    gps_time_ms=max(1, int(raw.get("gps_time_ms", raw.get("created_ms", 0)))),
+                    created_ms=max(1, int(raw.get("created_ms", 0))),
+                    updated_ms=max(1, int(raw.get("updated_ms", raw.get("created_ms", 0)))),
+                )
+                equipment_markers[marker.id] = marker
+                equipment_order.append(marker.id)
+        except (TypeError, ValueError):
+            return False
+
         self.stages, self.stage_order, self.selected_stage_id = stages, stage_order, selected
         if restore_stages:
             try:
@@ -654,6 +706,7 @@ class RoomState:
             except (TypeError, ValueError):
                 self.stage_updated_ms = incoming_updated if stages else 0
         self.events, self.event_order = events, event_order
+        self.equipment_markers, self.equipment_order = equipment_markers, equipment_order
         self.stop_car = stop_car
         self.operational_updated_ms = incoming_updated
         if not allow_older:
@@ -729,6 +782,23 @@ class RoomState:
 
     def stage_list(self) -> list[dict[str, Any]]:
         return [self.stages[sid].wire() for sid in self.stage_order if sid in self.stages]
+
+    def equipment_marker_list(self) -> list[dict[str, Any]]:
+        return [self.equipment_markers[mid].wire() for mid in self.equipment_order if mid in self.equipment_markers]
+
+    def next_equipment_name(self, kind: str) -> str:
+        prefix = kind.upper()
+        highest = 0
+        count = 0
+        pattern = re.compile(rf"^{re.escape(prefix)}\s+(\d+)$", re.IGNORECASE)
+        for marker in self.equipment_markers.values():
+            if marker.kind != kind:
+                continue
+            count += 1
+            match = pattern.fullmatch(marker.name.strip())
+            if match:
+                highest = max(highest, int(match.group(1)))
+        return f"{prefix} {max(highest, count) + 1:02d}"
 
 
 ROOMS: dict[str, RoomState] = {}
@@ -878,6 +948,7 @@ def room_state_payload(room: RoomState) -> dict[str, Any]:
         "last_gps_received_ms": room.last_gps_received_ms,
         "monitoring": room.monitoring, "service": room.service, "service_inside": room.service_inside,
         "identity": room.identity, "stages": room.stage_list(), "selected_stage_id": room.selected_stage_id,
+        "equipment_markers": room.equipment_marker_list(),
         "stop_car": room.stop_car.wire() if room.stop_car else None,
         "operational_updated_ms": room.operational_updated_ms,
         "stage_updated_ms": room.stage_updated_ms,
@@ -929,10 +1000,50 @@ async def handle_tracker_event(ws: web.WebSocketResponse, room: RoomState, data:
         await broadcast(room.viewers, {"type": "event_updated", "event": answered.wire(), "action": "crew_response", "operational_updated_ms": room.operational_updated_ms})
 
 
+async def handle_equipment_marker(ws: web.WebSocketResponse, room: RoomState, data: dict[str, Any]) -> None:
+    marker_id = safe_id(data.get("marker_id"))
+    marker_kind = str(data.get("kind", "")).lower()
+    if marker_id is None or marker_kind not in {"radio", "beacon"}:
+        await send_json(ws, {"type": "equipment_marker_delivery", "marker_id": data.get("marker_id"), "delivered": False, "reason": "invalid_marker"})
+        return
+    existing = room.equipment_markers.get(marker_id)
+    if existing:
+        await send_json(ws, {"type": "equipment_marker_delivery", "marker_id": marker_id, "delivered": True, "duplicate": True, "marker": existing.wire(), "server_time_ms": now_ms()})
+        return
+    try:
+        marker = EquipmentMarker(
+            id=marker_id,
+            kind=marker_kind,
+            name=marker_kind.upper(),
+            lat=bounded_number(data.get("lat"), -90, 90, "marker latitude"),
+            lon=bounded_number(data.get("lon"), -180, 180, "marker longitude"),
+            accuracy=bounded_number(data.get("accuracy"), 0, 100_000, "marker accuracy"),
+            gps_time_ms=max(1, int(data.get("gps_time_ms"))),
+            created_ms=max(1, int(data.get("created_ms", now_ms()))),
+            updated_ms=now_ms(),
+        )
+    except (TypeError, ValueError) as exc:
+        await send_json(ws, {"type": "equipment_marker_delivery", "marker_id": marker_id, "delivered": False, "reason": str(exc)})
+        return
+    async with room.lock:
+        if len(room.equipment_markers) >= MAX_EQUIPMENT_MARKERS:
+            await send_json(ws, {"type": "equipment_marker_delivery", "marker_id": marker_id, "delivered": False, "reason": "equipment marker limit reached"})
+            return
+        marker.name = room.next_equipment_name(marker_kind)
+        room.equipment_markers[marker.id] = marker
+        room.equipment_order.append(marker.id)
+        room.persist_operational()
+    await send_json(ws, {"type": "equipment_marker_delivery", "marker_id": marker_id, "delivered": True, "duplicate": False, "marker": marker.wire(), "server_time_ms": now_ms()})
+    await broadcast(room.viewers, {"type": "equipment_markers_updated", "equipment_markers": room.equipment_marker_list(), "operational_updated_ms": room.operational_updated_ms})
+
+
 async def handle_tracker_message(ws: web.WebSocketResponse, room: RoomState, data: dict[str, Any]) -> None:
     kind = data.get("type")
     if kind == "crew_event":
         await handle_tracker_event(ws, room, data)
+        return
+    if kind == "equipment_marker":
+        await handle_equipment_marker(ws, room, data)
         return
     if kind in {"stop_car_delivery", "stop_car_crew_ack"}:
         if room.stop_car and data.get("command_id") == room.stop_car.id:
@@ -1195,6 +1306,27 @@ async def handle_viewer_message(ws: web.WebSocketResponse, room: RoomState, data
             room.touch_stages()
             room.persist_operational()
             await broadcast(room.viewers, {"type": "stages_updated", "stages": room.stage_list(), "selected_stage_id": room.selected_stage_id, "operational_updated_ms": room.operational_updated_ms, "stage_updated_ms": room.stage_updated_ms}); return
+        elif kind == "equipment_action":
+            marker_id, action = safe_id(data.get("marker_id")), data.get("action")
+            marker = room.equipment_markers.get(marker_id or "")
+            if marker is None or action not in {"rename", "reposition", "delete"}:
+                raise ValueError("invalid equipment marker action")
+            if action == "rename":
+                name = str(data.get("name", "")).strip()
+                if not name:
+                    raise ValueError("marker name is required")
+                marker.name = name[:80]
+                marker.updated_ms = now_ms()
+            elif action == "reposition":
+                marker.lat = bounded_number(data.get("lat"), -90, 90, "marker latitude")
+                marker.lon = bounded_number(data.get("lon"), -180, 180, "marker longitude")
+                marker.accuracy = 0.0
+                marker.updated_ms = now_ms()
+            else:
+                room.equipment_markers.pop(marker.id, None)
+                room.equipment_order = [mid for mid in room.equipment_order if mid != marker.id]
+            room.persist_operational()
+            await broadcast(room.viewers, {"type": "equipment_markers_updated", "equipment_markers": room.equipment_marker_list(), "operational_updated_ms": room.operational_updated_ms}); return
         elif kind == "stop_car_send":
             if room.stop_car and room.stop_car.resolved_ms is None:
                 room.stop_car.sent_ms, room.stop_car.delivered_ms, room.stop_car.crew_ack_ms, room.stop_car.team_ack_ms = now_ms(), None, None, None
@@ -1592,6 +1724,63 @@ def google_earth_kml(room: RoomState, icon_href: str | None = None) -> str:
     return "".join(fragments)
 
 
+def stage_equipment_kml(room: RoomState) -> str:
+    """Build a self-contained stage/equipment KML for the downloadable KMZ."""
+    stage = room.stages.get(room.selected_stage_id or "")
+    if stage is None or len(stage.coords) < 2:
+        raise ValueError("select a stage before exporting KMZ")
+    stage_name = html.escape(stage.name)
+    stage_coords = " ".join(f"{lon:.8f},{lat:.8f},0" for lat, lon in stage.coords)
+    start, finish = stage.coords[0], stage.coords[-1]
+    fragments = [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        '<kml xmlns="http://www.opengis.net/kml/2.2"><Document>',
+        f'<name>{stage_name} · TGR-WRT equipment</name>',
+        '<Style id="stage"><LineStyle><color>ffff7600</color><width>5</width></LineStyle></Style>',
+        '<Style id="start"><IconStyle><scale>1.1</scale><Icon><href>http://maps.google.com/mapfiles/kml/paddle/grn-circle.png</href></Icon></IconStyle></Style>',
+        '<Style id="finish"><IconStyle><scale>1.1</scale><Icon><href>http://maps.google.com/mapfiles/kml/paddle/wht-stars.png</href></Icon></IconStyle></Style>',
+        '<Style id="radio"><IconStyle><scale>0.75</scale><Icon><href>icons/radio.png</href></Icon><hotSpot x="0.5" y="0.5" xunits="fraction" yunits="fraction"/></IconStyle></Style>',
+        '<Style id="beacon"><IconStyle><scale>0.75</scale><Icon><href>icons/beacon.png</href></Icon><hotSpot x="0.5" y="0.5" xunits="fraction" yunits="fraction"/></IconStyle></Style>',
+        f'<Placemark><name>{stage_name}</name><styleUrl>#stage</styleUrl><LineString><tessellate>1</tessellate><altitudeMode>clampToGround</altitudeMode><coordinates>{stage_coords}</coordinates></LineString></Placemark>',
+        f'<Placemark><name>{stage_name} START</name><styleUrl>#start</styleUrl><Point><coordinates>{start[1]:.8f},{start[0]:.8f},0</coordinates></Point></Placemark>',
+        f'<Placemark><name>{stage_name} FINISH</name><styleUrl>#finish</styleUrl><Point><coordinates>{finish[1]:.8f},{finish[0]:.8f},0</coordinates></Point></Placemark>',
+        '<Folder><name>RADIO and BEACON locations</name>',
+    ]
+    for marker in room.equipment_marker_list():
+        name = html.escape(marker["name"])
+        stamp = iso_timestamp(int(marker["gps_time_ms"]))
+        description = html.escape(
+            f"Type: {marker['kind'].upper()}\nRecorded: {stamp}\n"
+            f"GPS accuracy: {float(marker['accuracy']):.1f} m\n"
+            f"Coordinates: {float(marker['lat']):.6f}, {float(marker['lon']):.6f}"
+        )
+        fragments.append(
+            f'<Placemark><name>{name}</name><description>{description}</description>'
+            f'<styleUrl>#{marker["kind"]}</styleUrl><Point><altitudeMode>clampToGround</altitudeMode>'
+            f'<coordinates>{float(marker["lon"]):.8f},{float(marker["lat"]):.8f},0</coordinates></Point></Placemark>'
+        )
+    fragments.append('</Folder></Document></kml>')
+    return "".join(fragments)
+
+
+async def equipment_export_kmz(request: web.Request) -> web.Response:
+    room = viewer_http_room(request)
+    try:
+        kml = stage_equipment_kml(room)
+    except ValueError as exc:
+        raise web.HTTPBadRequest(text=str(exc)) from exc
+    output = io.BytesIO()
+    with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("doc.kml", kml)
+        archive.writestr("icons/radio.png", vehicle_icon_png("R", "#1687d9"))
+        archive.writestr("icons/beacon.png", vehicle_icon_png("B", "#f2b600"))
+    stage = room.stages.get(room.selected_stage_id or "")
+    safe_name = re.sub(r"[^A-Za-z0-9._-]+", "-", stage.name if stage else "stage").strip("-") or "stage"
+    response = web.Response(body=output.getvalue(), content_type="application/vnd.google-earth.kmz")
+    response.headers["Content-Disposition"] = f'attachment; filename="{safe_name}-equipment.kmz"'
+    return response
+
+
 async def google_earth_shares(request: web.Request) -> web.Response:
     room = viewer_http_room(request)
     if request.method == "GET":
@@ -1740,7 +1929,7 @@ async def security_headers(request: web.Request, handler: Any) -> web.StreamResp
 
 
 async def health(_: web.Request) -> web.Response:
-    return web.json_response({"ok": True, "version": "4.3.2", "rooms": len(ROOMS), "mileage_store": MILEAGE_STORE.available, "operational_store": OPERATIONAL_STORE.available, "google_earth_store": GOOGLE_EARTH_STORE.available, "time_ms": now_ms()})
+    return web.json_response({"ok": True, "version": "4.4", "rooms": len(ROOMS), "mileage_store": MILEAGE_STORE.available, "operational_store": OPERATIONAL_STORE.available, "google_earth_store": GOOGLE_EARTH_STORE.available, "time_ms": now_ms()})
 
 
 async def index(_: web.Request) -> web.FileResponse:
@@ -1751,6 +1940,7 @@ def create_app() -> web.Application:
     app = web.Application(middlewares=[security_headers], client_max_size=MAX_STAGE_UPLOAD + 1024)
     app.router.add_get("/healthz", health)
     app.router.add_post("/api/stages/preview", stage_preview)
+    app.router.add_get("/api/equipment/export.kmz", equipment_export_kmz)
     app.router.add_get("/api/google-earth/shares", google_earth_shares)
     app.router.add_post("/api/google-earth/shares", google_earth_shares)
     app.router.add_delete("/api/google-earth/shares/{share_id}", google_earth_revoke)

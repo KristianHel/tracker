@@ -1,6 +1,6 @@
-# TGR-WRT Vehicle Status V4.3.2
+# TGR-WRT Vehicle Status V4.4
 
-Complete GitHub replacement package built from the verified V4.3.1 package. V4.3.2 applies only the agreed Google Earth marker-size and heading-based chase-camera changes; the existing aiohttp/WebSocket tracker, phone, MapTiler, alerts, stages, mileage and Render architecture are retained.
+Complete GitHub replacement package built from the verified V4.3.2 package. V4.4 adds only the agreed RADIO/BEACON capture, offline synchronization, PC marker management, stage/equipment KMZ export and compact Google Earth vehicle marker; the existing aiohttp/WebSocket tracker, phone, MapTiler, alerts, stages, mileage and Render architecture are retained.
 
 > **Safety:** This browser application is a supplementary monitoring aid. It does not replace official rally safety, radio, emergency, or event-control procedures. Delivery cannot be guaranteed when a browser is suspended, a phone is locked, or network service is unavailable.
 
@@ -78,6 +78,19 @@ Complete GitHub replacement package built from the verified V4.3.1 package. V4.3
 - When **Camera following** is OFF, the camera feed contains no `Camera` instruction. Manual pan, rotate, tilt and zoom therefore remain free while the marker and trail continue to refresh approximately every two seconds.
 - Does not change the phone, monitoring, sounds, SOS/CREW OK, STOP CAR, stages, mileage, layouts, authentication, sharing or persistence.
 
+## V4.4 RADIO / BEACON stage-equipment update
+
+- Adds **+ RADIO** and **+ BEACON** buttons at the bottom of the existing vehicle-phone screen without adding a phone map or moving the SOS/CREW OK area.
+- Captures the latest valid GPS coordinates, GPS timestamp and accuracy with a unique marker ID. A strong multi-pulse vibration confirms a successful local save.
+- Stores unsent markers in IndexedDB with a localStorage mirror, survives a phone-page refresh, retries automatically after reconnection and removes a queued item only after server confirmation.
+- Adds a small phone service worker so the already-open phone application shell can recover from a refresh while offline. Browser/managed-device policies still require testing on the Samsung S24.
+- Numbers new points automatically as RADIO 01, RADIO 02, BEACON 01 and so on. Duplicate uploads are idempotent.
+- Displays RADIO and BEACON with different colours on the PC map. The EQUIPMENT window supports Locate, Rename, Move and individual Delete.
+- Persists equipment markers in the same SQLite operational state and same-browser recovery snapshot as stages, alerts and STOP CAR.
+- Exports the selected stage, START/FINISH and all RADIO/BEACON markers as a self-contained KMZ with embedded marker icons for Google Earth.
+- Reduces the Google Earth live vehicle marker to KML scale `0.62`, targeting approximately 35–40 screen pixels while preserving constant screen-size behaviour across zoom levels.
+- Leaves SOS/CREW OK, STOP CAR, monitoring, sounds, GPS filtering, mileage, stage controls and existing Google Earth sharing/camera behaviour unchanged.
+
 ## Repository layout
 
 ```text
@@ -91,6 +104,7 @@ public/
   launcher.js
   track.html
   tracker.js
+  tracker-sw.js
   view.html
   viewer.js
   styles.css
@@ -117,7 +131,7 @@ Open `http://localhost:10000`. The default development tokens are `change-me-tra
 ## Upload to the existing GitHub repository
 
 1. Back up the current repository with **Code → Download ZIP**.
-2. Extract this V4.3.2 package locally.
+2. Extract this V4.4 package locally.
 3. In the existing repository, replace the root files with the root files from this package.
 4. Replace the contents of the existing `public/` folder with this package's `public/` files. Keep the folder itself.
 5. Add `README.md`, `.gitignore`, and `tests/`.
@@ -128,10 +142,10 @@ The supplied `render.yaml` intentionally retains the existing service identity a
 
 ## Mileage, operational-state and Google Earth persistence
 
-V4.3.2 retains the two V4.2 recovery layers and the V4.3 server-side Google Earth store:
+V4.4 retains the V4.2 recovery layers and V4.3 server-side Google Earth store, and adds equipment markers to operational persistence:
 
-1. The team browser stores room-specific mileage and operational-state backups. Stage definitions use a separate IndexedDB backup (with localStorage fallback) and a separate revision so they can be restored safely after a server restart.
-2. The server stores mileage plus stages, notifications, incident markers and STOP CAR state in SQLite at `MILEAGE_DB_PATH` (default `data/mileage.sqlite3`).
+1. The team browser stores room-specific mileage and operational-state backups, including equipment markers. Stage definitions use a separate IndexedDB backup (with localStorage fallback) and a separate revision so they can be restored safely after a server restart.
+2. The server stores mileage plus stages, RADIO/BEACON markers, notifications, incident markers and STOP CAR state in SQLite at `MILEAGE_DB_PATH` (default `data/mileage.sqlite3`).
 3. The same SQLite file stores hashed Google Earth share secrets, revocation state and Google Earth trail/follow settings. Share secrets are never written to browser backups or returned by the active-share list.
 
 For server-side persistence across Render restarts, mount a Render persistent disk and set:
@@ -185,11 +199,15 @@ Do not change `TRACKER_TOKEN` or `VIEWER_TOKEN`. `PUBLIC_BASE_URL` contains no s
 17. **Google Earth layers:** Verify the vehicle initials/colour, GPS timestamp, last-known position, red trail, selected blue stage, START/FINISH and SERVICE boundary.
 18. **Google Earth controls:** Confirm trail Show/Hide, camera follow OFF by default, and ZERO Trail. After ZERO, confirm MapTiler history, route exports and every mileage counter are unchanged.
 19. **Google Earth restart:** With a mounted Render disk, restart the existing service and confirm active links, revocations and display settings persist.
-20. **V4.3.2 marker and chase camera:** Confirm the initials marker is approximately 3–4 times the V4.3.1 displayed diameter. With Camera following OFF, pan/rotate/tilt for at least ten seconds and confirm the camera does not move while GPS refreshes. Turn following ON and safely verify the vehicle is viewed from approximately 300 m behind with terrain and road ahead visible; confirm quick direction changes rotate over several refreshes, movement below 5 km/h holds the last heading, and a simulated GPS loss freezes the last view until recovery.
+20. **V4.3.2 chase camera regression:** Confirm Camera following still uses the heading-based chase view and remains OFF by default.
+21. **V4.4 phone capture:** With GPS live, press + RADIO and + BEACON; verify the strong multi-pulse vibration and local-save message. Repeat with 4G unavailable, then reconnect and confirm pending count returns to zero only after server confirmation.
+22. **V4.4 persistence and management:** Refresh the phone and PC, restart the service, then verify markers remain. On the PC, Locate, Rename, Move and individually Delete test markers.
+23. **V4.4 KMZ:** Select a stage, export stage + equipment KMZ, and verify its route, START/FINISH, RADIO and BEACON points in Google Earth.
+24. **V4.4 Google Earth marker:** Confirm the live vehicle initials marker is compact (target approximately 35–40 screen pixels) and remains the same screen size when zooming.
 
 ## Operational notes
 
-- Stage definitions and incident records are stored in SQLite and backed up by the team browser. Keep original route files available as an additional recovery source.
+- Stage definitions, equipment markers and incident records are stored in SQLite and backed up by the team browser. Keep original route files available as an additional recovery source.
 - Daily mileage is allocated using UTC in this package. If the rally requires a different midnight boundary, set the operating process accordingly before the event.
 - Route and event history remain bounded by the existing `HISTORY_LIMIT`, `SESSION_HISTORY_LIMIT`, and `EVENT_LIMIT` settings.
 - The MapTiler URL and key are preserved from the supplied working baseline.
