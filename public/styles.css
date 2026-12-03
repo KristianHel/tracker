@@ -34,7 +34,7 @@
 .identity-presets button.active{outline:3px solid #fff;outline-offset:1px;box-shadow:0 0 0 2px var(--preset)}
 
 .crew-actions{grid-template-columns:1fr 1fr}
-.phone-shell{grid-template-rows:38px minmax(132px,26vh) auto 66px 1fr}
+.phone-shell{grid-template-rows:38px minmax(132px,26vh) auto 66px minmax(0,1fr) 78px}
 .status-request{height:66px;margin:0;display:grid;grid-template-columns:1fr auto;grid-template-rows:auto auto;align-content:center;gap:.15rem .7rem;padding:.55rem .7rem;border:2px solid #ffad2b;background:#bf6700;color:#fff3dc;font-size:.72rem}
 .status-request strong{font-size:.85rem}.status-request span:last-child{grid-column:1/-1;font-weight:800;letter-spacing:.04em}.status-request.hidden{display:grid!important;visibility:hidden}
 .last-message.ack-flash{animation:ackflash .35s alternate 2}
@@ -46,7 +46,7 @@
   .ops-sidebar{overflow:visible;display:block}.active-alert-zone{right:8px;width:min(330px,60%)}.map-tools{left:58px;right:8px;max-width:none;overflow-x:auto}.notification-section{min-height:150px}
 }
 @media(max-height:720px){
-  .phone-shell{grid-template-rows:34px minmax(110px,23vh) auto 58px 1fr}.status-request{height:58px;padding:.35rem .55rem}.status-request strong{font-size:.75rem}.status-request{font-size:.64rem}
+  .phone-shell{grid-template-rows:34px minmax(110px,23vh) auto 58px minmax(0,1fr) 70px}.status-request{height:58px;padding:.35rem .55rem}.status-request strong{font-size:.75rem}.status-request{font-size:.64rem}
 }
 
 /* V4.2 controlled corrections */
@@ -73,3 +73,10 @@
 .google-earth-share b,.google-earth-share small{display:block}.google-earth-share small{color:var(--muted);margin-top:.2rem}
 .google-earth-share button{font-size:.68rem;padding:.4rem .55rem}
 @media(max-width:800px){.google-earth-create{grid-template-columns:1fr}.header-actions{flex-wrap:wrap;justify-content:flex-end}}
+
+/* V4.4 RADIO / BEACON location markers */
+.equipment-capture{min-height:0;background:#0f141a;border:1px solid #29323d;border-radius:7px;padding:.38rem;display:grid;grid-template-rows:1fr auto;gap:.28rem}
+.equipment-buttons{display:grid;grid-template-columns:1fr 1fr;gap:.45rem;min-height:0}.equipment-button{min-height:42px;padding:.4rem;font-size:1rem;letter-spacing:.04em;border-width:2px;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none;touch-action:manipulation}.equipment-button.radio{background:#125f9b;border-color:#3ca4ef}.equipment-button.beacon{background:#a87400;border-color:#ffd34f;color:#fff}.equipment-feedback{display:flex;justify-content:space-between;gap:.5rem;color:var(--muted);font-size:.62rem;padding:0 .15rem}.equipment-feedback b{color:#8fd4ff;white-space:nowrap}.equipment-feedback b.pending{color:#ffd34f}
+.equipment-pin{width:28px;height:28px;border-radius:50% 50% 50% 0;transform:rotate(-45deg);display:grid;place-items:center;border:2px solid #fff;box-shadow:0 2px 7px #0008;color:#fff;font:900 12px Arial}.equipment-pin.radio{background:#1687d9}.equipment-pin.beacon{background:#f2b600;color:#17130a}.equipment-pin.radio::after,.equipment-pin.beacon::after{content:attr(data-label)}.equipment-pin{line-height:1}.equipment-pin.radio,.equipment-pin.beacon{padding-top:0}.equipment-pin.radio,.equipment-pin.beacon{font-size:0}.equipment-pin.radio::before,.equipment-pin.beacon::before{font-size:12px;transform:rotate(45deg)}.equipment-pin.radio::before{content:'R'}.equipment-pin.beacon::before{content:'B'}
+.equipment-toolbar{display:flex;justify-content:space-between;align-items:center;gap:1rem}.equipment-toolbar .note{margin:0;max-width:62ch}.equipment-list{display:grid;gap:.55rem;max-height:58vh;overflow:auto;padding-right:.2rem}.equipment-row{display:grid;grid-template-columns:36px minmax(180px,1fr) auto;gap:.65rem;align-items:center;background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:.65rem}.equipment-kind{width:34px;height:34px;border-radius:50%;display:grid;place-items:center;border:2px solid #fff;font-weight:900}.equipment-kind.radio{background:#1687d9}.equipment-kind.beacon{background:#f2b600;color:#17130a}.equipment-row small{display:block;color:var(--muted);margin-top:.25rem}.equipment-controls{display:flex;gap:.35rem;flex-wrap:wrap;justify-content:flex-end}.equipment-controls button{font-size:.66rem;padding:.38rem .5rem}
+@media(max-width:800px){.equipment-toolbar{align-items:stretch;flex-direction:column}.equipment-row{grid-template-columns:34px 1fr}.equipment-controls{grid-column:1/-1;justify-content:flex-start}}

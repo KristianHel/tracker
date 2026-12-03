@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#090b0e">
-  <title>Live map | TGR-WRT Vehicle Status V4.3</title>
+  <title>Live map | TGR-WRT Vehicle Status V4.4</title>
   <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"><link rel="stylesheet" href="/styles.css">
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" defer></script>
   <script src="https://unpkg.com/jspdf@2.5.1/dist/jspdf.umd.min.js" defer></script>
@@ -10,16 +10,16 @@
 </head>
 <body class="viewer-page">
   <header class="app-header">
-    <div class="brand"><img src="/tgr-wrt-wordmark.svg" alt="TGR-WRT"><span>VEHICLE STATUS <b>V4.3</b></span></div>
+    <div class="brand"><img src="/tgr-wrt-wordmark.svg" alt="TGR-WRT"><span>VEHICLE STATUS <b>V4.4</b></span></div>
     <div class="header-signals" aria-label="Connection status"><span><i id="server-dot" class="signal-light red"></i><b id="server-status">OFFLINE</b></span><span><i id="tracker-dot" class="signal-light red"></i><b id="tracker-status">PHONE OFFLINE</b></span><span><i id="gps-dot" class="signal-light red"></i><b id="gps-status">GPS STALE</b></span></div>
-    <div class="header-actions"><button id="notification-history-open" class="compact-button" type="button">HISTORY <span id="notification-count" class="header-count">0</span></button><button id="stages-open" class="compact-button" type="button">STAGES</button><button id="google-earth-open" class="compact-button" type="button">GOOGLE EARTH</button><button id="system-check-open" class="compact-button" type="button">SYSTEM CHECK</button><button id="settings-open" class="icon-button" type="button" aria-label="Open settings">⚙</button></div>
+    <div class="header-actions"><button id="notification-history-open" class="compact-button" type="button">HISTORY <span id="notification-count" class="header-count">0</span></button><button id="stages-open" class="compact-button" type="button">STAGES</button><button id="equipment-open" class="compact-button" type="button">EQUIPMENT <span id="equipment-count" class="header-count">0</span></button><button id="google-earth-open" class="compact-button" type="button">GOOGLE EARTH</button><button id="system-check-open" class="compact-button" type="button">SYSTEM CHECK</button><button id="settings-open" class="icon-button" type="button" aria-label="Open settings">⚙</button></div>
   </header>
   <main class="operations-layout">
     <section class="map-stage">
       <div id="map" aria-label="Live vehicle map"></div><div id="toast-stack" class="toast-stack" aria-live="polite"></div>
       <section id="active-alert-zone" class="active-alert-zone" aria-live="assertive"><div class="alert-zone-title"><span>ACTIVE ALERTS</span><b id="active-count" class="count-badge">0</b></div><div id="stop-car-status" class="stop-car-status hidden"></div><div id="active-events" class="active-events"><p class="empty">No active alerts.</p></div></section>
       <div class="map-tools"><button id="follow-car" class="toggle-active" type="button" aria-pressed="true">Follow</button><button id="locate-vehicle" type="button">Vehicle</button><button id="locate-service" type="button">Service</button><button id="fit-stage" type="button">Fit stage</button><button id="fit-route" type="button">Fit route</button><button id="set-service" type="button">Set service</button></div>
-      <div id="map-pick-note" class="map-pick-note hidden">Click the service-area centre on the map · <button id="cancel-map-pick" type="button">Cancel</button></div>
+      <div id="map-pick-note" class="map-pick-note hidden"><span id="map-pick-text">Click the service-area centre on the map</span> · <button id="cancel-map-pick" type="button">Cancel</button></div>
     </section>
     <aside class="ops-sidebar">
       <section class="sidebar-section vehicle-summary">
@@ -45,6 +45,8 @@
   <dialog id="stages-dialog" class="settings-dialog wide-dialog"><form method="dialog"><header><div><span class="eyebrow">ROUTE MANAGEMENT</span><h2>Stages</h2></div><button class="icon-button" value="cancel">×</button></header><div class="stage-import"><input id="stage-file" type="file" accept=".kml,.kmz,.gpx" hidden><button id="stage-import" class="primary" type="button">Import KML / KMZ / GPX</button><span id="stage-import-status" class="muted">No import in progress</span></div><div id="stage-list" class="stage-list"><p class="empty">No stages imported.</p></div><p class="note">Stage definitions are retained in server storage and backed up in this team browser. ZERO and NEW SESSION do not remove them.</p></form></dialog>
 
   <dialog id="stage-preview-dialog" class="settings-dialog"><form id="stage-preview-form" method="dialog"><header><div><span class="eyebrow">IMPORT PREVIEW</span><h2>Select routes</h2></div><button class="icon-button" value="cancel">×</button></header><div id="stage-preview-list" class="preview-list"></div><div class="button-row"><button value="cancel" class="secondary">Cancel</button><button id="stage-preview-save" value="default" class="primary">Import selected</button></div></form></dialog>
+
+  <dialog id="equipment-dialog" class="settings-dialog wide-dialog"><form method="dialog"><header><div><span class="eyebrow">STAGE EQUIPMENT</span><h2>RADIO and BEACON markers</h2></div><button class="icon-button" value="cancel">×</button></header><div class="equipment-toolbar"><p class="note">Markers recorded by the vehicle phone synchronize automatically. Rename, locate, move or delete each point here.</p><button id="equipment-export-kmz" class="primary" type="button">EXPORT STAGE + EQUIPMENT KMZ</button></div><div id="equipment-list" class="equipment-list"><p class="empty">No equipment markers.</p></div><p id="equipment-export-note" class="note">The export contains the selected stage plus all RADIO and BEACON markers for Google Earth.</p></form></dialog>
 
   <dialog id="mileage-dialog" class="settings-dialog wide-dialog"><form method="dialog"><header><div><span class="eyebrow">REPORT MANAGER</span><h2>Mileage report</h2></div><button class="icon-button" value="cancel">×</button></header><div class="button-row report-actions"><button id="report-all" type="button">Select all</button><button id="report-none" type="button">Deselect all</button><button id="report-csv" type="button">Export CSV</button><button id="report-pdf" type="button">Export PDF</button></div><div class="table-wrap"><table class="report-table"><thead><tr><th>Include</th><th>Date</th><th>Session</th><th>Stage</th><th>Distance</th><th>Duration</th><th>Actions</th></tr></thead><tbody id="mileage-records"></tbody></table></div><div id="report-totals" class="report-totals"></div></form></dialog>
 
