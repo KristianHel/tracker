@@ -1,5 +1,5 @@
 'use strict';
-const CACHE='tgr-wrt-phone-v4.4';
+const CACHE='tgr-wrt-phone-v4.4.1';
 const APP_SHELL=['/track.html','/tracker.js','/styles.css','/tgr-wrt-wordmark.svg','/toyota-mark.svg'];
 self.addEventListener('install',event=>{
   event.waitUntil(caches.open(CACHE).then(cache=>cache.addAll(APP_SHELL)).then(()=>self.skipWaiting()));
@@ -12,7 +12,7 @@ self.addEventListener('fetch',event=>{
   if(request.method!=='GET')return;
   const url=new URL(request.url);
   if(url.origin!==self.location.origin||!APP_SHELL.includes(url.pathname))return;
-  event.respondWith(fetch(request).then(response=>{
+  event.respondWith(fetch(request,{cache:'no-store'}).then(response=>{
     const copy=response.clone();
     caches.open(CACHE).then(cache=>cache.put(url.pathname,copy));
     return response;
