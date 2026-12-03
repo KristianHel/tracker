@@ -1,4 +1,4 @@
-"""TGR-WRT Vehicle Status V4.4.
+"""TGR-WRT Vehicle Status V4.4.1.
 
 The V4 server deliberately retains the V3 aiohttp/WebSocket relay architecture.
 Live route data remains room-scoped in memory. Mileage ledgers, stage definitions,
@@ -53,9 +53,9 @@ MAX_STAGES = 50
 MAX_EQUIPMENT_MARKERS = 500
 MAX_GOOGLE_EARTH_SHARES = 50
 GOOGLE_EARTH_REFRESH_SECONDS = 2
-# The generated icon is 64 px. A 0.62 KML scale targets a compact 35-40 px
-# screen marker while retaining Google Earth's normal constant-screen sizing.
-GOOGLE_EARTH_MARKER_SCALE = 0.62
+# The generated icon is 64 px. A 0.90 KML scale targets approximately 58 px
+# while retaining Google Earth's normal constant-screen sizing.
+GOOGLE_EARTH_MARKER_SCALE = 0.90
 GOOGLE_EARTH_CAMERA_MIN_SPEED_MPS = 5.0 / 3.6
 GOOGLE_EARTH_CAMERA_HEADING_TAU_SECONDS = 2.0
 GOOGLE_EARTH_CAMERA_BEHIND_M = 300.0
@@ -64,6 +64,11 @@ GOOGLE_EARTH_CAMERA_TILT_DEGREES = 75.0
 GOOGLE_EARTH_CAMERA_ALTITUDE_M = round(
     (GOOGLE_EARTH_CAMERA_BEHIND_M + GOOGLE_EARTH_CAMERA_FORWARD_M)
     / math.tan(math.radians(GOOGLE_EARTH_CAMERA_TILT_DEGREES)),
+    1,
+)
+GOOGLE_EARTH_CAMERA_HORIZONTAL_M = GOOGLE_EARTH_CAMERA_BEHIND_M + GOOGLE_EARTH_CAMERA_FORWARD_M
+GOOGLE_EARTH_CAMERA_RANGE_M = round(
+    math.hypot(GOOGLE_EARTH_CAMERA_HORIZONTAL_M, GOOGLE_EARTH_CAMERA_ALTITUDE_M),
     1,
 )
 ID_PATTERN = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
@@ -1630,7 +1635,13 @@ def google_earth_smoothed_heading(room: RoomState) -> float:
 
 
 def google_earth_camera_kml(room: RoomState) -> str:
-    """Return an isolated chase-camera feed, or an empty document when Follow is OFF."""
+    """Return an isolated heading-based chase view, or an empty document when Follow is OFF.
+
+    Google Earth applies a ``LookAt`` view more consistently than a terrain-relative
+    ``Camera`` supplied by a refreshing NetworkLink. The look-at point is 1,500 m
+    ahead of the vehicle. With the configured range and tilt, the resulting camera
+    projects to approximately 300 m behind the vehicle.
+    """
     fragments = [
         '<?xml version="1.0" encoding="UTF-8"?>',
         '<kml xmlns="http://www.opengis.net/kml/2.2">',
@@ -1638,15 +1649,16 @@ def google_earth_camera_kml(room: RoomState) -> str:
     latest = room.current.latest
     if latest and room.google_earth.get("follow_enabled"):
         heading = google_earth_smoothed_heading(room)
-        camera_latitude, camera_longitude = point_at_distance(
-            latest.lat, latest.lon, GOOGLE_EARTH_CAMERA_BEHIND_M, heading + 180.0
+        target_latitude, target_longitude = point_at_distance(
+            latest.lat, latest.lon, GOOGLE_EARTH_CAMERA_FORWARD_M, heading
         )
         fragments.append(
-            '<NetworkLinkControl><minRefreshPeriod>1</minRefreshPeriod><Camera>'
-            f'<longitude>{camera_longitude:.8f}</longitude><latitude>{camera_latitude:.8f}</latitude>'
-            f'<altitude>{GOOGLE_EARTH_CAMERA_ALTITUDE_M:.1f}</altitude><heading>{heading:.1f}</heading>'
-            f'<tilt>{GOOGLE_EARTH_CAMERA_TILT_DEGREES:.1f}</tilt><roll>0</roll>'
-            '<altitudeMode>relativeToGround</altitudeMode></Camera></NetworkLinkControl>'
+            '<NetworkLinkControl><minRefreshPeriod>1</minRefreshPeriod><LookAt>'
+            f'<longitude>{target_longitude:.8f}</longitude><latitude>{target_latitude:.8f}</latitude>'
+            f'<altitude>0</altitude><heading>{heading:.1f}</heading>'
+            f'<tilt>{GOOGLE_EARTH_CAMERA_TILT_DEGREES:.1f}</tilt>'
+            f'<range>{GOOGLE_EARTH_CAMERA_RANGE_M:.1f}</range>'
+            '<altitudeMode>relativeToGround</altitudeMode></LookAt></NetworkLinkControl>'
         )
     fragments.append('<Document><name>TGR-WRT Chase Camera</name></Document></kml>')
     return "".join(fragments)
@@ -1929,7 +1941,7 @@ async def security_headers(request: web.Request, handler: Any) -> web.StreamResp
 
 
 async def health(_: web.Request) -> web.Response:
-    return web.json_response({"ok": True, "version": "4.4", "rooms": len(ROOMS), "mileage_store": MILEAGE_STORE.available, "operational_store": OPERATIONAL_STORE.available, "google_earth_store": GOOGLE_EARTH_STORE.available, "time_ms": now_ms()})
+    return web.json_response({"ok": True, "version": "4.4.1", "rooms": len(ROOMS), "mileage_store": MILEAGE_STORE.available, "operational_store": OPERATIONAL_STORE.available, "google_earth_store": GOOGLE_EARTH_STORE.available, "time_ms": now_ms()})
 
 
 async def index(_: web.Request) -> web.FileResponse:

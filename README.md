@@ -1,6 +1,6 @@
-# TGR-WRT Vehicle Status V4.4
+# TGR-WRT Vehicle Status V4.4.1
 
-Complete GitHub replacement package built from the verified V4.3.2 package. V4.4 adds only the agreed RADIO/BEACON capture, offline synchronization, PC marker management, stage/equipment KMZ export and compact Google Earth vehicle marker; the existing aiohttp/WebSocket tracker, phone, MapTiler, alerts, stages, mileage and Render architecture are retained.
+Complete GitHub replacement package built directly from the verified V4.4 package. V4.4.1 makes only the targeted RADIO/BEACON phone-handler, offline-queue, client-cache, Google Earth marker-size and chase-camera corrections. The existing aiohttp/WebSocket tracker, phone and PC layouts, SOS/CREW OK behavior, MapTiler, alerts, stages, mileage and Render architecture are retained.
 
 > **Safety:** This browser application is a supplementary monitoring aid. It does not replace official rally safety, radio, emergency, or event-control procedures. Delivery cannot be guaranteed when a browser is suspended, a phone is locked, or network service is unavailable.
 
@@ -88,8 +88,19 @@ Complete GitHub replacement package built from the verified V4.3.2 package. V4.4
 - Displays RADIO and BEACON with different colours on the PC map. The EQUIPMENT window supports Locate, Rename, Move and individual Delete.
 - Persists equipment markers in the same SQLite operational state and same-browser recovery snapshot as stages, alerts and STOP CAR.
 - Exports the selected stage, START/FINISH and all RADIO/BEACON markers as a self-contained KMZ with embedded marker icons for Google Earth.
-- Reduces the Google Earth live vehicle marker to KML scale `0.62`, targeting approximately 35–40 screen pixels while preserving constant screen-size behaviour across zoom levels.
+- V4.4 originally reduced the Google Earth live vehicle marker to KML scale `0.62` (approximately 35–40 screen pixels); the V4.4.1 repair below supersedes that size.
 - Leaves SOS/CREW OK, STOP CAR, monitoring, sounds, GPS filtering, mileage, stage controls and existing Google Earth sharing/camera behaviour unchanged.
+
+## V4.4.1 targeted repair
+
+- Rebinds RADIO and BEACON through a touch-safe pointer/click handler while suppressing the duplicate synthetic click generated after a touch.
+- Gives immediate local-save feedback and a distinct `350/100/350/100/500 ms` vibration pattern without changing the established SOS or CREW OK vibration calls.
+- Preserves a marker captured while IndexedDB is still opening, mirrors the queue to localStorage immediately and retries queued markers after WebSocket authentication, reconnect, browser-online and interval events.
+- Removes a pending marker only after the server returns its marker-specific delivery confirmation; the PC continues to receive the existing full equipment-list update.
+- Versions the phone JavaScript and service-worker registration as V4.4.1, bumps the application-shell cache and forces network revalidation so an older V4.4 script cannot remain paired with the new buttons.
+- Enlarges the 64 px Google Earth live-vehicle icon to KML scale `0.90`, targeting approximately 58 screen pixels.
+- Replaces the refreshing terrain-relative `Camera` instruction with a heading-based `LookAt`: the target is approximately 1,500 m ahead and the calculated range/tilt projects the camera to approximately 300 m behind the vehicle.
+- Leaves SOS/CREW OK handlers and vibration, STOP CAR, monitoring, sounds, GPS filtering, mileage, stages, PC equipment controls, KMZ export contents, layouts, authentication and persistence architecture unchanged.
 
 ## Repository layout
 
@@ -112,6 +123,7 @@ public/
   toyota-mark.svg
 tests/
   test_v4.py
+  test_tracker_phone.js
 ```
 
 ## Verify locally
@@ -131,7 +143,7 @@ Open `http://localhost:10000`. The default development tokens are `change-me-tra
 ## Upload to the existing GitHub repository
 
 1. Back up the current repository with **Code → Download ZIP**.
-2. Extract this V4.4 package locally.
+2. Extract this V4.4.1 package locally.
 3. In the existing repository, replace the root files with the root files from this package.
 4. Replace the contents of the existing `public/` folder with this package's `public/` files. Keep the folder itself.
 5. Add `README.md`, `.gitignore`, and `tests/`.
@@ -203,7 +215,8 @@ Do not change `TRACKER_TOKEN` or `VIEWER_TOKEN`. `PUBLIC_BASE_URL` contains no s
 21. **V4.4 phone capture:** With GPS live, press + RADIO and + BEACON; verify the strong multi-pulse vibration and local-save message. Repeat with 4G unavailable, then reconnect and confirm pending count returns to zero only after server confirmation.
 22. **V4.4 persistence and management:** Refresh the phone and PC, restart the service, then verify markers remain. On the PC, Locate, Rename, Move and individually Delete test markers.
 23. **V4.4 KMZ:** Select a stage, export stage + equipment KMZ, and verify its route, START/FINISH, RADIO and BEACON points in Google Earth.
-24. **V4.4 Google Earth marker:** Confirm the live vehicle initials marker is compact (target approximately 35–40 screen pixels) and remains the same screen size when zooming.
+24. **V4.4.1 Google Earth marker:** Confirm the live vehicle initials marker is clearly visible at approximately 55–60 screen pixels and remains the same screen size when zooming.
+25. **V4.4.1 chase camera:** Turn Camera following ON while moving above 5 km/h. Confirm the view follows the smoothed heading, looks toward a point approximately 1,500 m ahead and frames the vehicle from approximately 300 m behind. Turn following OFF and confirm manual camera control remains free.
 
 ## Operational notes
 

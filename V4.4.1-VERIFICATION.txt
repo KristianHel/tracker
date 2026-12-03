@@ -1,0 +1,76 @@
+TGR-WRT Vehicle Status V4.4.1 - Verification Record
+=====================================================
+
+Baseline
+--------
+TGR-WRT-Vehicle-Status-V4.4-Complete.zip
+SHA-256: 14b4730e0c2b4e56555df8c7a80d4a117c863bd841f957a003becc68bb296d6a
+
+Diagnosis
+---------
+- The V4.4 package already contained RADIO/BEACON click handlers and the
+  server-side equipment-marker WebSocket pipeline passed its tests.
+- The reported device symptom was: new buttons visible, but no local message,
+  vibration or PC marker, while the existing SOS/CREW OK code still worked.
+- That combination is consistent with the new V4.4 HTML being paired with an
+  older cached tracker.js. The V4.4 assets and service-worker registration had
+  no release-specific URL, so a managed mobile browser could retain a mixed
+  application shell.
+- V4.4.1 prevents that mismatch and also hardens the phone event and queue path.
+
+Targeted corrections
+--------------------
+- RADIO and BEACON now use a touch-safe pointer/click binding. The synthetic
+  click after a touch is suppressed so one press creates exactly one marker.
+- Successful capture immediately updates the phone status, starts a distinct
+  350/100/350/100/500 ms vibration pattern, and mirrors the marker to local
+  storage before asynchronous IndexedDB work.
+- A marker captured while the IndexedDB queue is loading is merged rather than
+  overwritten.
+- Pending markers are retried after authenticated WebSocket connection,
+  reconnection, browser-online, page visibility return and the existing timer.
+- A pending marker is removed only after marker-specific server confirmation.
+- track.html loads tracker.js and styles.css with the V4.4.1 release query.
+  The service-worker URL and cache are V4.4.1 and shell fetches force network
+  revalidation before using the offline fallback.
+- Google Earth live vehicle scale is 0.90: 64 px x 0.90 = 57.6 px target size.
+- Camera Follow uses a heading-based LookAt target 1,500 m ahead. The calculated
+  range and 75-degree tilt imply a camera ground position approximately 300 m
+  behind the vehicle.
+
+Scope protection
+----------------
+- The SOS and CREW OK handlers and vibration expression are unchanged.
+- STOP CAR, monitoring, sounds, GPS acceptance/filtering, mileage, sessions,
+  stages, PC equipment controls, equipment KMZ contents, layouts,
+  authentication, sharing, revocation and persistence architecture are retained.
+- No live GitHub repository or Render service was changed.
+
+Verification performed
+----------------------
+- Original V4.4 ZIP integrity and SHA-256 verified before modification.
+- Python byte compilation: passed.
+- JavaScript syntax checks for all public/*.js and the phone harness: passed.
+- Python automated regression suite: 28/28 tests passed.
+- Executable phone JavaScript integration test: passed.
+  * GPS fix -> RADIO touch -> immediate local queue and vibration.
+  * Synthetic click suppression -> exactly one marker.
+  * Reconnection/authentication -> queued marker upload.
+  * Server delivery -> pending marker removed and synchronized message shown.
+  * BEACON click -> local save and online send path.
+  * SOS/CREW OK vibration expression unchanged.
+- WebSocket equipment tests: ingestion, duplicate prevention, numbering,
+  viewer update, rename, reposition and delete passed.
+- Google Earth XML tests: 0.90 marker scale, 1,500 m forward LookAt target,
+  implied 300 m camera-behind geometry, heading smoothing, low-speed hold,
+  loss/recovery behavior and Follow OFF passed.
+- Local HTTP health smoke test: version 4.4.1; mileage, operational and
+  Google Earth stores ready.
+
+Physical verification still required
+------------------------------------
+- Confirm touch feedback and vibration on the managed Samsung S24.
+- Confirm IndexedDB/service-worker retention under the device policy.
+- Confirm real 4G loss/recovery and PC equipment-list appearance.
+- Confirm final 55-60 px marker appearance and chase framing in Google Earth Pro
+  on the operating PC and terrain used by the team.
